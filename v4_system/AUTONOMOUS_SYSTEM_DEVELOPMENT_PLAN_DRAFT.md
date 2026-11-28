@@ -963,5 +963,23 @@ data), no paper trading, no live trading, no registered experiments.
 
 ---
 
+## 15. Decision log — recorder maintenance mode (2026-11-28)
+
+**Decision**: live recorder enters maintenance mode (running, no new
+features). Research effort moves to archive-testable ideas. Rationale:
+archive audit (§ below) shows klines/aggTrades/bookDepth/metrics/
+fundingRate/premiumIndexKlines cover 2019→now for UM perps, while
+liquidationSnapshot is CM-only (ended 2024-10-14) and bookTicker
+archive was discontinued 2024-04 — so the only truly non-backfillable
+data is the live liquidation feed and current bookTicker, which keep
+recording but get no further investment.
+
+**What reopens recorder work**: (a) archive-testable candidates
+exhausted with no edge found, (b) a specific hypothesis requiring
+liquidation/bookTicker history emerges, (c) ≥90 days of clean
+post-fix coverage accumulated making the data usable.
+
+---
+
 *End of draft rev 2. Awaiting owner review. Nothing herein is
 approved, frozen, registered, or authorized for implementation.*
