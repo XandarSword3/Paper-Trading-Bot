@@ -85,22 +85,24 @@ local-only; `origin/phase2-v4-adapter` is at `16e0673`.
 
 | Dataset | Coverage (verified) | Rows (example) |
 |---|---|---|
-| Perp klines 1m/5m/15m | 2023-01-01 → 2026-11-28 | BTC 1m: 2,055,544 |
+| Perp klines 1m/5m/15m | local: 2023-01-01 → 2026-11-28; **archive: BTC/ETH 2019-12-31 →, SOL 2020-09-14 →** (backfill possible, not yet downloaded) | BTC 1m: 2,055,544 |
 | Perp klines 1h | BTC 2019-09-08, ETH 2019-11-27, SOL 2020-09-14 → 2026-11-28 | BTC 1h: 63,306 |
 | Spot klines 1h | BTC/ETH 2017-08-17, SOL 2020-08-11 → 2026-11-28 | BTC spot 1h: 81,239 |
 | Funding settlements | BTC 2019-09-10, ETH 2019-11-27, SOL 2020-09-13 → 2026-11-28 | BTC: 7,909 |
-| OI (REST resamples 5m/15m/1h/4h/1d) | ~2026-10-28/30 → 2026-11-28 (**~30 days only**) | BTC 1h: 735 |
+| OI (REST resamples 5m/15m/1h/4h/1d) | local REST: ~2026-10-28/30 → 2026-11-28 (**~30 days — REST API cap, NOT exchange limit**); **archive metrics: BTC 2020-09-01 →, ETH 2021-12-01 →, 5-min rows** (WP-03 ingestion pending) | BTC 1h: 735 |
 | Live recorder output | ~2026-11-27/28 → present (~1–2 days, growing) | ~93 MB at inspection |
 
 64 manifest entries total. Item-8 validation: 1 PASS / 63 INCOMPLETE /
 0 FAIL (INCOMPLETE = unknown `available_at` for bulk history, not
 structural defects).
 
-**Follow-up noted**: the item-8 validation report still describes OI
-as "capped ~30 days" in its limitations text. That wording is accurate
-for the REST-sourced data but predates the archive investigation; it
-should be corrected when the OI archive ingestion pipeline lands so
-the report distinguishes REST coverage from archive availability.
+**Follow-up noted**: the item-8 validation report describes OI as
+"capped ~30 days by Binance (exchange-side)". Corrected 2026-11-28
+per archive audit: the ~30-day cap is the **REST endpoint limit**,
+not an exchange-side data limit — the metrics archive on
+data.binance.vision provides 5-min OI/long-short-ratio rows from
+2020-09-01 (BTC) / 2021-12-01 (ETH) → present. Report wording updated
+to distinguish REST coverage from archive availability.
 
 ### 2.3 Hardware (verified)
 
@@ -229,7 +231,7 @@ historical sim → live-data paper → (future) live.
 | Family | Required data | Frequency | Exec complexity | Cost sensitivity | Capital need | Post-cost viability (prior evidence) | ML components used | Feasibility now |
 |---|---|---|---|---|---|---|---|---|
 | Funding/basis carry | Funding + perp/spot klines | 8h settlements, daily rebalance | Low | Low (low turnover) | Medium | **Known: ~stablecoin yield** (B5/B8/C1–C4); needs ML overlay or breadth to improve | Regime, return forecast, opportunity detector | ✅ Data exists; re-run only with new mechanism |
-| Short-term momentum | 1m–1h klines | 1m–1h | Low | High (turnover) | Medium | Unknown at 1m–15m; NO EDGE at 1h/4h (Family 1) | Return forecast, regime | ✅ Data exists (1m from 2023) |
+| Short-term momentum | 1m–1h klines | 1m–1h | Low | High (turnover) | Medium | Unknown at 1m–15m; NO EDGE at 1h/4h (Family 1) | Return forecast, regime | ✅ Data exists (archive 1m from 2019-12-31 BTC/ETH, 2020-09-14 SOL) |
 | Mean reversion | 1m–15m klines | 1m–15m | Low | High | Medium | Unknown; A3/A4 WF failed at daily+ | Return forecast, regime | ✅ Data exists |
 | Breakout/vol expansion | klines + vol | 5m–1h | Low | High | Medium | H03 KILL (latency artifact); Turtle NO EDGE | Regime, opportunity detector | ⚠️ Research needed |
 | Liquidation cascades | Liquidation feed | Seconds–minutes | High | Very high | High | H01 KILL at 1m fade; needs different mechanism | Order-flow, microstructure | ❌ Data accumulating (~days) |
@@ -978,6 +980,44 @@ recording but get no further investment.
 exhausted with no edge found, (b) a specific hypothesis requiring
 liquidation/bookTicker history emerges, (c) ≥90 days of clean
 post-fix coverage accumulated making the data usable.
+
+### 15.1 Archive-first candidate families (drafts, NOT registered)
+
+Archive audit (2026-11-28, data.binance.vision listed directly):
+klines 1m/1h BTC/ETH from 2019-12-31, SOL from 2020-09-14; aggTrades
+same; metrics (5-min OI + long/short ratios) BTC 2020-09-01 /
+ETH 2021-12-01 → present; bookDepth ~30s percentage-band snapshots
+from 2023-01-01 → present; fundingRate monthly 2020-01 →;
+premiumIndexKlines from 2019-12-24 →. **bookTicker archive
+DISCONTINUED ~2024-04; liquidationSnapshot is CM-only, ended
+2024-10-14 — UM liquidation history exists nowhere but the live
+recorder.**
+
+**Candidate families (owner review pending, nothing registered)**:
+
+- **short-horizon-price-only** (merged momentum + mean-reversion;
+  funding rate REMOVED as a feature): klines-only, archive-sufficient,
+  recorder NOT needed. **12 trials total** = 3 assets × 4 configs
+  (2 signal families × 2 parameter sets). The "≥2 of 3 assets" pass
+  rule is KEPT and counted inside the 12 — each asset×config is one
+  trial; the rule is an aggregation criterion over those trials, not
+  extra trials. Numeric pass/fail criteria are PROPOSALS pending
+  owner approval before registration (min trades, WF folds, Sharpe,
+  drawdown, DSR at cumulative N).
+- **Candidate C (vol-expansion breakout) DROPPED** — overlaps the
+  killed Turtle (NO EDGE) and H03 (latency-artifact KILL) work; not
+  revived without a genuinely new mechanism.
+- **aggTrades order-flow-imbalance** (taker-signed volume imbalance,
+  1–15 min horizons): archive-sufficient (aggTrades daily from
+  2019-12-31), recorder NOT needed for research — but see cost
+  viability note in the draft; taker-cost model likely makes it
+  unviable at these horizons.
+- **Holdout**: PREREG II.5 already defines a locked single-touch
+  holdout (2026-11-01 → 2026-11-28, ~27 days, veto gate). A proposed
+  extension to a 12-month archive holdout is **OWNER MUST APPROVE** —
+  note 2026-04→2026-10 was burned by Programs D/E (1h) and B/C
+  (daily), so "last 12 months" is NOT fully untouched; contamination
+  must be disclosed per frequency.
 
 ---
 

@@ -551,3 +551,14 @@ def test_bybit_unrecognised_topic_is_logged(tmp_path, monkeypatch, caplog):
     assert any("orderbook.1.BTCUSDT" in rec.message for rec in caplog.records), \
         "unrecognised Bybit topic was not logged"
     assert _rows_on_disk(tmp_path, "bybit_liquidations") == []
+
+
+def test_data_dir_cli_option_redirects_output(tmp_path, monkeypatch):
+    """--data-dir must redirect recorder output away from data/live."""
+    import sys
+    monkeypatch.setattr(lr, "build_recorders", lambda flush_seconds: [])
+    monkeypatch.setattr(sys, "argv",
+                        ["live_recorder.py", "--data-dir", str(tmp_path)])
+    lr.main()
+    assert lr.DATA_DIR == tmp_path
+    assert tmp_path.exists()
