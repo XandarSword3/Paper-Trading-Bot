@@ -226,7 +226,9 @@ def test_other_streams_keep_default_policy():
     recs = lr.build_recorders(60.0)
     by_name = {r.name: r for r in recs}
     bt = by_name["binance_bookticker"]
-    assert bt.backoff_initial == 5.0 and bt.backoff_max == 5.0
+    assert bt.backoff_initial == 1.0 and bt.backoff_max == 15.0
+    assert bt.backoff_reset_seconds == 30.0
+    assert bt.healthy_reset_seconds == 300.0
     assert bt.require_data_for_reset is True
     for name in ("binance_liquidations", "bybit_liquidations"):
         r = by_name[name]
@@ -237,12 +239,12 @@ def test_other_streams_keep_default_policy():
 
 def test_reconnect_delay_caps_per_stream():
     recs = {r.name: r for r in lr.build_recorders(60.0)}
-    # bookTicker: hard cap 5s (jitter allowed below it).
+    # bookTicker: hard cap 15s (jitter allowed below it).
     bt = recs["binance_bookticker"]
     bt._backoff_failures = 500
     for _ in range(1000):
         d = bt._next_delay()
-        assert 0.0 < d <= 5.0, d
+        assert 0.0 < d <= 15.0, d
     # Liquidations: hard cap 10s.
     for name in ("binance_liquidations", "bybit_liquidations"):
         r = recs[name]
@@ -518,3 +520,57 @@ def test_repeated_stale_reconnects_keep_one_unhealthy_since(tmp_path, monkeypatc
     _run_until_attempts(r, attempts, 4)
     assert r._unhealthy_since is not None
     assert r._confirmed_healthy is False
+
+# -- backoff_reset_seconds split from healthy_reset_seconds ------------------
+
+def test_backoff_reset_seconds_defaults_to_healthy(tmp_path, monkeypatch):
+    r = lr.StreamRecorder("s", "ws://x", lambda m: [], healthy_reset_seconds=123.0)
+    assert r.backoff_reset_seconds == 123.0
+    r2 = lr.StreamRecorder("s", "ws://x", lambda m: [], healthy_reset_seconds=300.0,
+                           backoff_reset_seconds=30.0)
+    assert r2.backoff_reset_seconds == 30.0
+    assert r2.healthy_reset_seconds == 300.0
+
+
+def test_backoff_resets_at_30s_with_data_despite_300s_health(tmp_path, monkeypatch):
+    """bookTicker policy: a 35s connection WITH data resets backoff even
+    though the 300s health streak is far from confirmed."""
+    clock = FakeClock()
+    flap = [("msgx", 3), ("fail",)]
+    stable35 = [("msgx", 35), ("fail",)]  # >=30s up with data, <<300s health
+    r, attempts = _make_recorder(
+        tmp_path, monkeypatch, clock, [flap, flap, stable35, flap],
+        max_attempts=4, backoff_reset_seconds=30.0,
+        healthy_reset_seconds=300.0, require_data_for_reset=True)
+    _run_until_attempts(r, attempts, 4)
+    sleeps = clock.sleeps
+    assert len(sleeps) >= 3
+    # delays: ~1s, ~2s, then reset -> ~1s again (initial=1.0 in this test? no:
+    # _make_recorder default backoff_initial=5.0 unless overridden)
+    assert 0.75 * 5 <= sleeps[0] <= 1.25 * 5
+    assert 0.75 * 10 <= sleeps[1] <= 1.25 * 10
+    assert 0.75 * 5 <= sleeps[2] <= 1.25 * 5, \
+        f"backoff did not reset after 30s-with-data: {sleeps[2]}"
+    assert r._backoff_failures == 1
+    # Health streak must NOT have confirmed (only 35s < 300s).
+    assert r._confirmed_healthy is False
+
+
+def test_backoff_does_not_reset_at_30s_without_data(tmp_path, monkeypatch):
+    """require_data_for_reset: 35s up but ZERO messages -> still a failure."""
+    clock = FakeClock()
+    nodata35 = [("sleep", 0.0), ("fail",)]  # handshake then immediate fail
+    # Use a script that stays connected 35s with no messages: FakeWS has no
+    # such item, so simulate via msg_count check instead at unit level.
+    r = lr.StreamRecorder("s", "ws://x", lambda m: [],
+                          backoff_reset_seconds=30.0,
+                          healthy_reset_seconds=300.0,
+                          require_data_for_reset=True)
+    r._backoff_failures = 3
+    r.msg_count = 0
+    r._record_attempt_outcome(clock.monotonic() - 35.0, 0)
+    assert r._backoff_failures == 4  # no data -> counted as failure
+    # With data it resets.
+    r.msg_count = 5
+    r._record_attempt_outcome(clock.monotonic() - 35.0, 0)
+    assert r._backoff_failures == 0

@@ -101,6 +101,7 @@ class StreamRecorder:
                  backoff_initial: float = RECONNECT_BASE_DELAY,
                  backoff_max: float = RECONNECT_MAX_DELAY,
                  healthy_reset_seconds: float = 300.0,
+                 backoff_reset_seconds: float | None = None,
                  require_data_for_reset: bool = False,
                  track_health: bool = False) -> None:
         self.name = name
@@ -134,11 +135,17 @@ class StreamRecorder:
         self._flush_seq = 0
         self._subscribe_failures = 0
         # Reconnect backoff state. A successful handshake does NOT reset
-        # this; only a connection that stays up for healthy_reset_seconds
+        # this; only a connection that stays up for backoff_reset_seconds
         # (and, when require_data_for_reset, actually receives data) does.
+        # backoff_reset_seconds is deliberately separate from
+        # healthy_reset_seconds: health confirmation can demand a long
+        # streak while backoff only needs proof the link is usable again.
         self.backoff_initial = backoff_initial
         self.backoff_max = backoff_max
         self.healthy_reset_seconds = healthy_reset_seconds
+        self.backoff_reset_seconds = (backoff_reset_seconds
+                                      if backoff_reset_seconds is not None
+                                      else healthy_reset_seconds)
         self.require_data_for_reset = require_data_for_reset
         self._backoff_failures = 0
         # Health tracking (opt-in via track_health): a stream is UNHEALTHY
@@ -323,7 +330,7 @@ class StreamRecorder:
                                 msg_count_at_connect: int) -> None:
         """Update backoff after a connection attempt ends.
 
-        Only a genuinely healthy connection (up for healthy_reset_seconds
+        Only a genuinely stable connection (up for backoff_reset_seconds
         and, if required, having received data) resets the failure counter.
         A handshake that drops after seconds counts as a failure.
         """
@@ -333,10 +340,10 @@ class StreamRecorder:
             return
         uptime = time.monotonic() - conn_start_mono
         got_data = self.msg_count > msg_count_at_connect
-        if uptime >= self.healthy_reset_seconds and (
+        if uptime >= self.backoff_reset_seconds and (
                 got_data or not self.require_data_for_reset):
             if self._backoff_failures:
-                logger.info("%s: connection healthy for %.0fs, backoff reset",
+                logger.info("%s: connection stable for %.0fs, backoff reset",
                             self.name, uptime)
             self._backoff_failures = 0
         else:
@@ -696,15 +703,18 @@ def build_recorders(flush_seconds: float) -> list[StreamRecorder]:
                        ws_ping_interval=20.0, ws_ping_timeout=30.0,
                        backoff_max=10.0),
         # bookTicker is high-frequency: a few seconds of silence means a dead
-        # socket, so use a data-staleness timeout. It also gets the strict
-        # reconnect policy (5s initial, x2, cap 5s, jitter; reset only after
-        # 5 continuous healthy minutes WITH data) because Binance's
-        # /public/stream endpoint has been dropping it every few seconds.
+        # socket, so use a data-staleness timeout. Reconnect policy: 1s
+        # initial, x2, cap 15s, jitter; backoff resets after 30s up WITH
+        # data (backoff_reset_seconds, separate from the 300s health streak).
+        # Binance's /public/stream drops it every ~15-85s, so a 300s reset
+        # threshold meant the failure counter never reset and every retry
+        # paid the full cap delay.
         StreamRecorder("binance_bookticker", BINANCE_BOOK_URL,
                        parse_binance_bookticker, flush_seconds=flush_seconds,
                        sample_seconds=1.0, sample_key=lambda r: r.get("symbol"),
                        staleness_timeout=5.0,
-                       backoff_initial=5.0, backoff_max=5.0,
+                       backoff_initial=1.0, backoff_max=15.0,
+                       backoff_reset_seconds=30.0,
                        healthy_reset_seconds=300.0, require_data_for_reset=True,
                        track_health=True),
         StreamRecorder("bybit_liquidations", BYBIT_LIQ_URL,
