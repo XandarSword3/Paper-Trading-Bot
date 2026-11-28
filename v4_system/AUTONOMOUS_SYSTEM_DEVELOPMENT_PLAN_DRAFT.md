@@ -339,7 +339,7 @@ tests, acceptance, complexity, resources, unlocks.
 - **Acceptance**: ≥7 days continuous, ≥15/20 symbols healthy, gap rate
   <1%, measured storage within budget.
 - **Complexity**: Medium. **Resources**: ~2.1–2.8 GB/day download,
-  ~0.15–0.3 GB/day stored (§8.2, probe v2). **Unlocks**: all
+  ~0.2–0.35 GB/day stored (§8.2, probe v2 + measured parquet). **Unlocks**: all
   microstructure research.
 
 ### WP-02 — Universe registry + eligibility intervals (P0)
@@ -668,33 +668,39 @@ to get uptime-adjusted):
   (4.1–4.4 GB/day raw), dominated by low-cap perps (EVAA 72k msgs,
   BTW 35k, O 21k vs BTC 4.4k in 10 min). Confirms archive-backfill
   priority; live-recording aggTrade is NOT proposed.
-- **depth5 is change-driven**: ~0.3–0.7 msg/s per symbol vs the 10/s
-  push ceiling — pushes only on top-5-level changes, not on a fixed
-  clock. v1's 31 msg/s was inflated by reconnect replays/dup windows;
-  v2's 7.6 msg/s is the realistic figure.
+- **depth5 rate differs ~4× between the two probes** (v1: 31.4 msg/s,
+  v2: 7.6 msg/s top-20). The likelier causes are a different top-20
+  symbol set per run and time of day — NOT reconnect inflation
+  (downtime lowers a measured rate, it cannot raise it). depth5 is
+  change-driven: ~0.3–0.7 msg/s per symbol vs the 10/s push ceiling.
+  **All daily GB/day figures in this section are order-of-magnitude
+  estimates only** — two 10-min samples cannot bound daily volume.
 - **bookTicker per-symbol rates vary ~100×** (EVAA 15.0k msgs vs XAG
   153 in 10 min) — 24h quote volume does NOT predict tick rate;
   universe selection for live recording should use measured rates,
   not quote volume alone.
 
-**Stored-size estimates** (unchanged assumptions — verify on first
-week of parquet data): JSONL raw ≈ download above; parquet
-~10–20× reduction assumed. Live-recording set (liq+bookTicker+depth5,
-top-20): ~2.1–2.8 GB/day download, est. **~0.15–0.3 GB/day stored**
-→ ~55–110 GB/year. aggTrade excluded (archive-sourced).
+**Stored-size estimates** — parquet ratio now MEASURED, not assumed:
+one real day of bookTicker JSONL (2026-11-28, BTC/ETH/SOL, 162,025
+rows, 48.1 MB raw) → **4.37 MB parquet zstd = 11.0× reduction**
+(temp-dir conversion, originals untouched). Live-recording set
+(liq+bookTicker+depth5, top-20): ~2.1–2.8 GB/day download, est.
+**~0.2–0.35 GB/day stored** → ~70–130 GB/year. aggTrade excluded
+(archive-sourced).
 
 **Universe size decision**: live-recording universe = **top-20 USDT
 perps by 24h quote volume** (measured feasible: ~2.1–2.8 GB/day
-download, est. ~0.15–0.3 GB/day stored — see caveat below that quote
+download, est. ~0.2–0.35 GB/day stored — see caveat below that quote
 volume poorly predicts per-symbol tick rates). The *tradable/research* universe (WP-02
 eligibility filters) may be larger for klines-only data — klines are
 cheap (~MBs/symbol/year) — but live high-frequency streams stay at
 top-20 until storage/bandwidth justify expansion. M2 and FIP-1 both
 use 20 — aligned.
 
-**Storage budget reality**: 64.4 GB free now. At ~0.15–0.3 GB/day
-stored (parquet, unverified assumption), ~7–14 months of headroom
-without expansion or retention policy — but JSONL raw is ~2.1–2.8
+**Storage budget reality**: 64.4 GB free now. At ~0.2–0.35 GB/day
+stored (parquet, measured 11× on one bookTicker day), ~6–10 months of
+headroom without expansion or retention policy — but JSONL raw is
+~2.1–2.8
 GB/day, so compaction must happen within days, not months. A
 retention/compaction policy (parquet-ize JSONL older than 7 days,
 then drop raw) is required — engineering recommendation.
@@ -834,6 +840,18 @@ no such amendment exists, so the per-combination reading stands.
   measured from `_gaps/` records — which now log `disconnected_at`
   separately from the last-message timestamp (fixed 2026-11-28) —
   not assumed.
+  **PROPOSED numeric thresholds (OWNER MUST FIX BEFORE ANY RESULTS
+  ARE SEEN — currently unset)**:
+  - Per-stream per-UTC-day coverage ≥ **95%** inside any evaluation
+    window (i.e., ≤72 min of gap time/day/stream).
+  - No single gap > **15 min** inside an evaluation window unless the
+    whole window is excluded.
+  - Shared outages (≥2 streams down at once, per `coverage_report.py`)
+    exclude the affected window entirely — they are not "coverage".
+  - Liquidation feeds: coverage computed only from post-fix records
+    (`disconnected_at` present); pre-fix records are unusable.
+  - Thresholds apply per stream actually used by the hypothesis; a
+    hypothesis using bookTicker+liquidations needs BOTH to pass.
 
 ---
 
@@ -843,7 +861,7 @@ no such amendment exists, so the per-combination reading stands.
 
 | Task | Feasible now? | Notes |
 |---|---|---|
-| Live recording top-20 (liq+bookTicker+depth5) | ✅ Yes | ~2.1–2.8 GB/day download, network-bound; ~0.15–0.3 GB/day stored (parquet est.) |
+| Live recording top-20 (liq+bookTicker+depth5) | ✅ Yes | ~2.1–2.8 GB/day download, network-bound; ~0.2–0.35 GB/day stored (parquet measured 11×) |
 | Kline/funding/OI backfill | ✅ Yes | Existing downloader |
 | OI archive ingestion | ✅ Yes | ~70MB compressed; hours |
 | Feature engineering on klines | ✅ Yes | Pandas/polars |
@@ -893,7 +911,7 @@ research — cannot be accelerated, only started earlier.
 ### Requires owner approval
 | Decision | Why owner-only | Recommended default |
 |---|---|---|
-| **Storage budget** | ~55–110 GB/year live recording (parquet est.) + backfills vs 64GB free; JSONL raw ~2.1–2.8 GB/day forces early compaction | Approve ~500GB–1TB budget; parquet+retention policy |
+| **Storage budget** | ~70–130 GB/year live recording (parquet measured) + backfills vs 64GB free; JSONL raw ~2.1–2.8 GB/day forces early compaction | Approve ~500GB–1TB budget; parquet+retention policy |
 | **Compute upgrade / cloud** | Temporal models, production trading | Defer until GBM baseline exhausted |
 | **Exchange/account access** | Trading requires API keys | Paper/testnet first; no live without authorization |
 | **Live trading authorization** | Real money risk | Only after ≥6mo paper + sign-off |
