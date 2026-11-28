@@ -734,7 +734,15 @@ def main() -> None:
     ap.add_argument("--flush-seconds", type=float, default=60.0)
     ap.add_argument("--streams", nargs="*", default=None,
                     help="subset of: binance_liquidations binance_bookticker bybit_liquidations")
+    ap.add_argument("--data-dir", default=None,
+                    help="override output directory (default: data/live). "
+                         "Use for tests/self-tests so they never write "
+                         "into production data.")
     args = ap.parse_args()
+
+    global DATA_DIR
+    if args.data_dir:
+        DATA_DIR = Path(args.data_dir)
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
