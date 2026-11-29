@@ -224,7 +224,7 @@ intervals / margin-tier snapshots (item 6). See
 | 2026-04-01→2026-10-09 | D (reserved) | ETH | all | **FRESH hold-out, never touched** |
 | 2026-04-01→2026-10-31 | E (partial) | 36 perps | 1h | new_edge holdout slice |
 | 2026-10-23→2026-11-22 | E7 | 20 perps | order-flow | microstructure (unusable) |
-| 2026-11-01→2026-11-28 | **nobody** | BTC/ETH/SOL | all v4 datasets | **unused by any experiment** |
+| 2026-11-01→2026-11-28 | **nobody** *(superseded — see IV.1)* | BTC/ETH/SOL | all v4 datasets | ~~unused by any experiment~~ **CONTAMINATED**: H09–H12 consumed 2026-11-01→2026-11-26 |
 
 ### Overlaps and contamination
 
@@ -298,34 +298,46 @@ where only current snapshots exist, the snapshot is used with an explicit
 
 ## II.5 Freeze commit and holdout definition
 
+*Superseded 2026-11-28 by Part IV (commit `37f43f4`). The holdout period
+originally designated here — 2026-11-01 → 2026-11-28 — was subsequently
+found to be **CONTAMINATED** (see IV.1–IV.2). This section is retained as
+the historical record of the original designation; **Part IV is
+authoritative** for holdout status and for the future-only holdout
+policy (IV.3).*
+
 1. **Freeze commit**: the commit that introduces this Part II document
    (hash recorded in `v4_system/trials_log.csv` and the item-7 final
    report). From that commit onward, the research specification is
    frozen: hypotheses, cost model, trial budget, evaluation criteria.
-2. **Holdout period**: **2026-11-01 00:00:00 UTC → 2026-11-28** (end of
-   available v4 data). ~27 days.
-3. **Holdout validity evidence**:
-   - No intraday experiment (Programs D, E) consumed data after
-     2026-10-31 (Program E 1h holdout slice ends 2026-10-31).
-   - Programs B/C consumed the same calendar window at **daily**
-     frequency only (different timeframe, different strategies) —
-     disclosed contamination risk: LOW but non-zero.
-   - The V4 engine fetched this window on 2026-11-28; no strategy has
-     read it.
+2. **Holdout period (original designation — NOW CONTAMINATED)**:
+   **2026-11-01 00:00:00 UTC → 2026-11-28** (end of available v4 data).
+   ~27 days. This window is **CONTAMINATED**: Program E experiments
+   H09 (OI pilot), H10 (premium fade), H11 (SOL basis check) and H12
+   (pairs mean-reversion) consumed 2026-11-01→2026-11-26 at 1h /
+   8h-event / daily frequency, and their outcomes were recorded and
+   influenced program-level strategy selection (FINDINGS.md kill/keep
+   decisions). Family 1 excluded the window (folds ≤2026-10-31), but
+   that does not restore the window's independence for the research
+   program as a whole. November 2026 is therefore **not** an independent
+   holdout, **not** pristine, and **not** a valid veto gate. Note the
+   distinction between downloaded and consumed data: the V4 engine also
+   fetched November 1m/5m/15m data that no strategy consumed — that does
+   not change the contamination caused by H09–H12.
+3. **Holdout validity evidence (original claim — FALSIFIED by IV.1)**:
+   the original text asserted no strategy had read the window. IV.1
+   documents the actual consumption by H09–H12; the claim is corrected
+   there.
 4. **Previous exposure**: BTC/SOL 2026-04→2026-10 burned; ETH
    2026-04→2026-10-09 reserved by Program D (not reused); everything
    ≤2026-10-31 used by at least one program.
-5. **Holdout usage rules**: single-touch evaluation of the frozen
-   candidate only; no feature selection, hyperparameter tuning, or
-   strategy selection on holdout data; results reported as-is.
+5. **Holdout usage rules (original — SUPERSEDED)**: the single-touch /
+   veto-gate rules below applied only to the now-contaminated window and
+   no longer govern any evaluation. Future holdout use is governed
+   exclusively by IV.3.
 6. **Honest limitation**: 27 days is SHORT. A 1h strategy produces
-   ~650 bars; a 4h strategy ~160 bars. The holdout can confirm or veto
-   a candidate but cannot establish statistical significance alone.
-   This is reported honestly: the holdout is a **veto gate**, not a
-   proof of edge. If Phase 2 candidates need more holdout data, the
-   only defensible option is to WAIT for new data to accumulate (the
-   recorder is running) and extend the holdout forward — never to
-   reach backward into burned windows.
+   ~650 bars; a 4h strategy ~160 bars. Even had the window been
+   uncontaminated, it could confirm or veto a candidate but not
+   establish statistical significance alone.
 7. **Post-freeze changes**: any modification to strategy, features,
    costs, or evaluation criteria after the freeze commit requires a new
    PREREG amendment (dated, appended, committed BEFORE the change runs)

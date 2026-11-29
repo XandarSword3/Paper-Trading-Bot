@@ -1012,12 +1012,16 @@ recorder.**
   2019-12-31), recorder NOT needed for research — but see cost
   viability note in the draft; taker-cost model likely makes it
   unviable at these horizons.
-- **Holdout**: PREREG II.5 already defines a locked single-touch
-  holdout (2026-11-01 → 2026-11-28, ~27 days, veto gate). A proposed
-  extension to a 12-month archive holdout is **OWNER MUST APPROVE** —
-  note 2026-04→2026-10 was burned by Programs D/E (1h) and B/C
-  (daily), so "last 12 months" is NOT fully untouched; contamination
-  must be disclosed per frequency.
+- **Holdout**: the November 2026 window (2026-11-01 → 2026-11-28) is
+  **CONTAMINATED** — Program E experiments H09–H12 consumed
+  2026-11-01→2026-11-26 and their outcomes influenced program-level
+  strategy selection (PREREG IV.1–IV.2). Family 1 excluded the window,
+  but that does not restore its independence. It is not pristine, not
+  untouched, and not a valid veto gate. All history ≤2026-11-28 is
+  development data. The only defensible holdout is **future-only**:
+  data strictly after an owner-approved freeze commit + UTC timestamp,
+  accumulating ≥6 months (daily) / ≥3 months (intraday) per PREREG IV.3.
+  Authoritative rules: `v4_system/PREREG.md` Part IV.
 
 ---
 
