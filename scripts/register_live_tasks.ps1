@@ -13,7 +13,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$repo = "D:\Work\Attempts to Code\BTC Strategy\BTC Strategy"
+$repo = Split-Path -Parent $PSScriptRoot
 $user = "$env:USERDOMAIN\$env:USERNAME"
 
 $common = @{
