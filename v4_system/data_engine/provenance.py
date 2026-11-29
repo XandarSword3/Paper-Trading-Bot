@@ -394,10 +394,19 @@ def _payload_value(v):
             v = v.item()
         except (ValueError, AttributeError):
             pass
+    # Missing-like values must hash identically in memory and after a
+    # parquet round-trip: pandas uses NaN in object columns while parquet
+    # may surface None (or vice versa). Normalize all of them to None.
+    if v is None:
+        return None
+    try:
+        if bool(pd.isna(v)):
+            return None
+    except (TypeError, ValueError):
+        pass
     # Parquet may promote an int column to float64 (e.g. when nulls are
     # present); 1 and 1.0 are the same logical value for hashing.
-    if isinstance(v, float) and v == v and v.is_integer() \
-            and abs(v) < 2**53:
+    if isinstance(v, float) and v.is_integer() and abs(v) < 2**53:
         return int(v)
     return v
 
