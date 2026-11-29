@@ -7,6 +7,9 @@ REPORTS_DIR = os.path.join(V4_ROOT, "reports")
 TRIALS_LOG = os.path.join(V4_ROOT, "trials_log.csv")
 MANIFEST_PATH = os.path.join(DATA_DIR, "MANIFEST.json")
 
+# WP-02 universe registry (Parquet + JSON manifest; registry state, not market data).
+UNIVERSE_REGISTRY_DIR = os.path.join(DATA_DIR, "universe_registry")
+
 # Binance USDⓈ-M futures (perp) and spot REST base URLs.
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
