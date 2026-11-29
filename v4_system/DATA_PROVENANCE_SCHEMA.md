@@ -29,6 +29,11 @@ download timestamp is ingestion time only.
   rows → ingestion provenance unknown.
 - `available_basis` (string, optional): evidence class for
   `available_at` — see §4.
+- `available_ref` (string, optional): pointer to the specific evidence.
+- `evidence_batch_id` (string, optional): the acquisition batch that
+  produced the availability evidence — independent of `batch_id`.
+- `availability_evidence_id` (string, optional): stable id into the
+  manifest `provenance.evidence` registry.
 
 ## 3. Provenance metadata model
 
@@ -57,7 +62,11 @@ re-submitting the same `batch_id` with different content raises
 ```json
 "provenance": {
   "schema_version": 1,
-  "batches": { "<batch_id>": { ...batch record... } }
+  "batches": { "<batch_id>": { ...batch record... } },
+  "evidence": { "<evidence_id>": { "batch_id", "available_at",
+      "available_basis", "available_ref", "dataset", "event_time",
+      "payload_sha256" } },
+  "conflicts": [ ...deduplicated audit records... ]
 }
 ```
 
@@ -150,14 +159,21 @@ observations is treated as a conflict, never silently aligned.
 `provenance.merge_observations` merges them:
 
 - The surviving row keeps the **latest acquisition provenance**
-  (`ingested_at`/`batch_id` — most recent observation of the same fact).
+  (`batch_id`/`ingested_at` — most recent observation of the same fact).
 - `available_at`/`available_basis`/`available_ref` take the **earliest
-  valid evidence** across all duplicates (availability is a property of
-  the information, not of the latest download). Ties break
+  defensible evidence** across all duplicates. Ties break
   deterministically: basis priority `receipt > exchange_published >
   vendor_published`, then `batch_id`. A duplicate with no evidence never
   erases existing evidence; if NO duplicate has evidence, availability
   stays unknown.
+- **Evidence provenance is independent of acquisition provenance.** The
+  surviving row's `batch_id` may be batch B while its availability
+  evidence originates in batch A: `evidence_batch_id` records the
+  evidence's originating batch and `availability_evidence_id` a stable
+  registry id — neither is overwritten by a newer acquisition batch.
+- ALL distinct evidence records observed for the exact observation
+  (canonical and non-canonical) are preserved in the manifest
+  `provenance.evidence` registry, each bound to its payload sha256.
 - Superseded `batch_id`s are recorded in the manifest conflict ledger
   (`reason="exact_duplicate_merged"`).
 
@@ -168,8 +184,12 @@ observations is treated as a conflict, never silently aligned.
   across different payloads (a replacement never acquires the previous
   version's `available_at`).
 - A `payload_conflict` record is appended to the manifest ledger with
-  both payload sha256 hashes, both batch_ids and both availability
-  values — the superseded observation remains fully auditable.
+  both payload sha256 hashes, both batch_ids, both ingestion timestamps,
+  and BOTH sides' complete availability evidence (`available_at`,
+  `available_basis`, `available_ref`, `availability_evidence_id`,
+  `evidence_batch_id`) — the rejected incoming observation remains fully
+  auditable, and its evidence is registered without ever being attached
+  to the selected payload.
 - Resolution is deterministic: `existing` always wins by contract;
   results do not depend on input row order, filesystem order or
   randomness. There is deliberately **no source-priority rule** —
@@ -186,18 +206,33 @@ and timestamps inside a record describe the run that first detected it.
 
 ## 10. Availability evidence traceability
 
-- `available_basis` classifies the evidence category;
-  **`available_ref`** (optional, written by `stamp_rows`) is a free-text
-  pointer to the specific supporting evidence (receipt field, batch id,
-  document reference). `available_ref` requires a non-null
-  `available_at`.
-- Evidence remains linked to its acquisition batch via `batch_id` →
-  `provenance.batches[batch_id]` in the manifest, and survives refreshes
-  because exact-duplicate merges preserve the earliest evidence with
-  its ref.
+Two independent provenance chains exist per observation:
+
+- **Acquisition provenance**: `batch_id` + `ingested_at` →
+  `provenance.batches[batch_id]` — how/when the persisted observation
+  was most recently acquired.
+- **Availability-evidence provenance**: `available_at` +
+  `available_basis` + `available_ref` + `evidence_batch_id` +
+  `availability_evidence_id` → `provenance.evidence[evidence_id]` —
+  which batch produced the availability evidence and what it claims.
+
+`availability_evidence_id` is deterministic in (batch, event time,
+timestamp, basis, ref), so re-observing identical evidence never
+creates duplicate registry records. Evidence records carry
+`payload_sha256`, binding them to the exact observation payload —
+evidence for one payload version can never justify another.
+
+- `available_basis` classifies the evidence category; `available_ref`
+  is a free-text pointer to the specific supporting evidence.
+  `available_ref` requires a non-null `available_at`.
+- Unknown availability carries NO evidence reference (validated).
+- Referential integrity is enforced at `store.save`:
+  `evidence_batch_id` must resolve to a recorded batch;
+  `availability_evidence_id` requires `available_at` +
+  `evidence_batch_id`; evidence ids with conflicting content are
+  rejected; registry records are immutable.
 - An `available_basis` value alone is NOT proof of historical
-  availability — it only states what kind of evidence the timestamp
-  claims; WP-G admission gates must verify the evidence itself.
+  availability — WP-G admission gates must verify the evidence itself.
 
 ## 11. Event-time quality
 

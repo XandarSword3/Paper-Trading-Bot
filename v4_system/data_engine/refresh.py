@@ -74,12 +74,14 @@ def _stamp_new_rows(new: pd.DataFrame, *, source: str, endpoint: str,
 
 def _merge(existing: pd.DataFrame, new: pd.DataFrame,
            dataset: str = "") -> tuple:
-    """Provenance-aware merge: returns (merged_df, conflict_records).
+    """Provenance-aware merge: returns (merged_df, conflict_records,
+    evidence_records).
 
     Delegates to ``provenance.merge_observations`` — exact duplicates
-    merge provenance (earliest valid availability evidence preserved),
-    conflicting payloads keep the existing observation and are audited
-    in the manifest conflict ledger. Ambiguous identity raises.
+    merge provenance (earliest valid availability evidence preserved
+    WITH its own evidence-batch linkage), conflicting payloads keep the
+    existing observation and are audited in the manifest conflict
+    ledger. Ambiguous identity raises.
     """
     return provenance.merge_observations(existing, new, dataset=dataset)
 
@@ -139,7 +141,7 @@ def refresh_klines_dataset(name: str, symbol: str, interval: str,
     new, batches = _stamp_new_rows(
         new, source=f"{kind} klines tail refresh {symbol} {interval}",
         endpoint=endpoint, method="tail_refresh")
-    merged, conflicts = _merge(existing, new, dataset=name)
+    merged, conflicts, evidence = _merge(existing, new, dataset=name)
     merged = pit.drop_unfinished_candles(merged, interval, as_of)
 
     report = _tail_report(merged, as_of, interval)
@@ -154,7 +156,7 @@ def refresh_klines_dataset(name: str, symbol: str, interval: str,
                source=f"refresh tail of {name}", symbol=symbol,
                timeframe=interval,
                extra={"refresh": report}, batches=batches,
-               conflicts=conflicts)
+               conflicts=conflicts, evidence=evidence)
     return report
 
 
@@ -172,7 +174,7 @@ def refresh_funding_dataset(name: str, symbol: str,
     new, batches = _stamp_new_rows(
         new, source=f"funding tail refresh {symbol}",
         endpoint="fapi/v1/fundingRate", method="tail_refresh")
-    merged, conflicts = _merge(existing, new, dataset=name)
+    merged, conflicts, evidence = _merge(existing, new, dataset=name)
     report = {"dataset": name, "symbol": symbol, "as_of": str(as_of),
               "fetched_rows": int(len(new)),
               "added_rows": int(len(merged) - len(existing)),
@@ -181,7 +183,7 @@ def refresh_funding_dataset(name: str, symbol: str,
               "refreshed_at": _now().isoformat()}
     store.save(merged, name, source=f"refresh tail of {name}", symbol=symbol,
                timeframe="funding", extra={"refresh": report},
-               batches=batches, conflicts=conflicts)
+               batches=batches, conflicts=conflicts, evidence=evidence)
     return report
 
 
@@ -202,7 +204,7 @@ def refresh_oi_dataset(name: str, symbol: str, period: str = "1h",
     new, batches = _stamp_new_rows(
         new, source=f"open-interest tail refresh {symbol} {period}",
         endpoint="futures/data/openInterestHist", method="tail_refresh")
-    merged, conflicts = _merge(existing, new, dataset=name)
+    merged, conflicts, evidence = _merge(existing, new, dataset=name)
     report = {"dataset": name, "symbol": symbol, "period": period,
               "as_of": str(as_of), "fetched_rows": int(len(new)),
               "added_rows": int(len(merged) - len(existing)),
@@ -212,7 +214,7 @@ def refresh_oi_dataset(name: str, symbol: str, period: str = "1h",
     store.save(merged, name,
                source=f"refresh tail of {name}", symbol=symbol,
                timeframe=period, extra={"refresh": report}, batches=batches,
-               conflicts=conflicts)
+               conflicts=conflicts, evidence=evidence)
     return report
 
 

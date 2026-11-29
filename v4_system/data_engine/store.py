@@ -95,7 +95,8 @@ def _timeframe_for(name: str) -> str | None:
 def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
          timeframe: str | None = None, extra: dict | None = None,
          available_at=None, batches: dict | None = None,
-         conflicts: list | None = None) -> str:
+         conflicts: list | None = None,
+         evidence: list | None = None) -> str:
     """Persist ``df`` atomically and update the manifest.
 
     ``available_at`` (optional): scalar timestamp or Series aligned with
@@ -118,6 +119,11 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
     ``provenance.merge_observations`` (payload conflicts kept-existing,
     exact-duplicate merges). Appended to the manifest's deduplicated
     conflict ledger.
+
+    ``evidence`` (optional): availability-evidence registry records
+    (e.g. non-canonical evidence preserved by a merge). Merged
+    immutably into ``provenance.evidence``; canonical row evidence is
+    collected automatically from the dataframe.
     """
     if available_at is not None:
         df = df.copy()
@@ -133,6 +139,22 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
         provenance.validate_batch_dict(batch_dict)
         known.add(batch_id)
     provenance.validate_rows_against_batches(df, known)
+    provenance.validate_evidence_references(df, known)
+    # Canonical row-level evidence -> registry records (non-canonical
+    # evidence preserved by merge_observations arrives via ``evidence``).
+    row_evidence = provenance.collect_evidence_records(df, dataset=name)
+    all_evidence = list(row_evidence) + list(evidence or [])
+    # Deduplicate by evidence_id; conflicting content for the same id
+    # is rejected (evidence ids are content-deterministic).
+    ev_map = {}
+    for rec in all_evidence:
+        rec = dict(rec)
+        rec["dataset"] = name  # evidence belongs to the saved dataset
+        eid = rec["evidence_id"]
+        if eid in ev_map and ev_map[eid] != rec:
+            raise provenance.ProvenanceError(
+                f"evidence_id {eid} registered with conflicting content")
+        ev_map[eid] = rec
 
     os.makedirs(DATA_DIR, exist_ok=True)
     path = dataset_path(name)
@@ -156,7 +178,8 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
     os.replace(tmp, path)
     update_manifest(name, df, path, source=source, symbol=symbol,
                     timeframe=timeframe, extra=extra, batches=batches,
-                    conflicts=conflicts)
+                    conflicts=conflicts,
+                    evidence=list(ev_map.values()))
     return path
 
 

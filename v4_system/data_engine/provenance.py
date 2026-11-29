@@ -83,12 +83,19 @@ COL_INGESTED_AT = "ingested_at"
 COL_AVAILABLE_BASIS = "available_basis"
 COL_AVAILABLE_REF = "available_ref"
 COL_EVENT_TIME_QUALITY = "event_time_quality"
+# Availability-evidence provenance: WHICH batch produced the availability
+# evidence, and a stable id into the manifest evidence registry. These
+# are independent of ``batch_id`` (latest acquisition) — an observation
+# acquired in batch B may carry availability evidence from batch A.
+COL_EVIDENCE_BATCH_ID = "evidence_batch_id"
+COL_EVIDENCE_ID = "availability_evidence_id"
 
 # Columns that are provenance metadata, NOT market-data payload. Payload
 # comparisons for conflict detection exclude exactly these.
 PROVENANCE_COLUMNS = frozenset({
     COL_BATCH_ID, COL_INGESTED_AT, COL_AVAILABLE_BASIS,
     COL_AVAILABLE_REF, COL_EVENT_TIME_QUALITY, "available_at",
+    COL_EVIDENCE_BATCH_ID, COL_EVIDENCE_ID,
 })
 
 
@@ -243,7 +250,39 @@ def stamp_rows(df: pd.DataFrame, batch: AcquisitionBatch,
         out[COL_AVAILABLE_BASIS] = basis
         if available_ref is not None:
             out[COL_AVAILABLE_REF] = available_ref
+        # Evidence provenance: the batch that produced THIS evidence and
+        # a stable per-observation registry id — independent of the row's
+        # acquisition batch_id (which may later be superseded).
+        out[COL_EVIDENCE_BATCH_ID] = batch.batch_id
+        av_series = out["available_at"]
+        ref_series = out[COL_AVAILABLE_REF] if COL_AVAILABLE_REF in out \
+            else pd.Series([None] * len(out), index=out.index)
+        ids = [
+            evidence_id(batch.batch_id, et, av, basis, ref)
+            if pd.notna(av) else pd.NA
+            for et, av, ref in zip(out.index, av_series, ref_series)
+        ]
+        out[COL_EVIDENCE_ID] = pd.array(ids, dtype="string")
     return out
+
+
+def evidence_id(batch_id: str, event_time, available_at, basis: str,
+                ref: Optional[str]) -> str:
+    """Stable identifier for one availability-evidence record.
+
+    Deterministic in (originating batch, observation event time,
+    timestamp, basis, ref) so the same evidence re-observed in later
+    merges maps to the same id — repeated ingestion never creates
+    duplicate evidence records, and evidence for one observation can
+    never collide with evidence for another.
+    """
+    ts = pd.Timestamp(available_at)
+    try:
+        et = pd.Timestamp(event_time).isoformat()
+    except (TypeError, ValueError):
+        et = str(event_time)
+    raw = f"{batch_id}|{et}|{ts.isoformat()}|{basis}|{ref or ''}"
+    return "ev-" + hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def batches_from_manifest_provenance(prov: Optional[Mapping[str, Any]]) -> dict:
@@ -379,18 +418,101 @@ def _merge_exact_duplicate(rows: list) -> pd.Series:
     if _avail_key(best)[0] == 1:
         out["available_at"] = best.get("available_at")
         out[COL_AVAILABLE_BASIS] = best.get(COL_AVAILABLE_BASIS)
-        if COL_AVAILABLE_REF in best.index \
-                and pd.notna(best.get(COL_AVAILABLE_REF)):
-            out[COL_AVAILABLE_REF] = best.get(COL_AVAILABLE_REF)
-        elif COL_AVAILABLE_REF in out.index:
-            out[COL_AVAILABLE_REF] = pd.NA
+        for col in (COL_AVAILABLE_REF, COL_EVIDENCE_BATCH_ID,
+                    COL_EVIDENCE_ID):
+            if col in best.index and pd.notna(best.get(col)):
+                out[col] = best.get(col)
+            elif col in out.index:
+                out[col] = pd.NA
     else:
         # No valid evidence anywhere -> availability stays unknown.
-        out["available_at"] = pd.NaT if "available_at" in out.index else pd.NaT
+        out["available_at"] = pd.NaT
         out[COL_AVAILABLE_BASIS] = "unknown"
-        if COL_AVAILABLE_REF in out.index:
-            out[COL_AVAILABLE_REF] = pd.NA
+        for col in (COL_AVAILABLE_REF, COL_EVIDENCE_BATCH_ID,
+                    COL_EVIDENCE_ID):
+            if col in out.index:
+                out[col] = pd.NA
     return out
+
+
+def _evidence_record(row: pd.Series, key, dataset: str) -> dict:
+    """Build the registry record for one row's availability evidence.
+
+    Evidence is bound to the exact payload hash so it can never be
+    applied to a different payload version.
+    """
+    pcols = [c for c in row.index if c not in PROVENANCE_COLUMNS]
+    return {
+        "evidence_id": str(row.get(COL_EVIDENCE_ID)),
+        "dataset": dataset,
+        "event_time": str(key),
+        "payload_sha256": payload_hash(row, pcols),
+        "batch_id": str(row.get(COL_EVIDENCE_BATCH_ID) or ""),
+        "available_at": str(pd.Timestamp(row.get("available_at")))
+            if pd.notna(row.get("available_at")) else None,
+        "available_basis": str(row.get(COL_AVAILABLE_BASIS) or ""),
+        "available_ref": str(row.get(COL_AVAILABLE_REF))
+            if pd.notna(row.get(COL_AVAILABLE_REF)) else None,
+    }
+
+
+def collect_evidence_records(df: pd.DataFrame,
+                             dataset: str = "") -> list:
+    """All distinct availability-evidence records referenced by ``df``.
+
+    Used by ``store.save`` to register canonical row evidence; merge
+    additionally preserves non-canonical evidence via its own return.
+    """
+    if COL_EVIDENCE_ID not in df.columns:
+        return []
+    mask = df[COL_EVIDENCE_ID].notna()
+    recs = {}
+    for idx, row in df[mask].iterrows():
+        rec = _evidence_record(row, idx, dataset)
+        recs[rec["evidence_id"]] = rec
+    return list(recs.values())
+
+
+def validate_evidence_references(df: pd.DataFrame,
+                                 known_batch_ids) -> None:
+    """Referential-integrity checks for availability evidence.
+
+    - ``evidence_batch_id`` must resolve to a recorded acquisition batch.
+    - ``availability_evidence_id`` requires ``available_at`` AND
+      ``evidence_batch_id`` (evidence without a timestamp or origin is
+      meaningless).
+    - Unknown availability (null ``available_at``) must not carry an
+      evidence id.
+    """
+    if COL_EVIDENCE_ID not in df.columns:
+        return
+    sub = df[df[COL_EVIDENCE_ID].notna() | df["available_at"].notna()] \
+        if "available_at" in df.columns else df[df[COL_EVIDENCE_ID].notna()]
+    for idx, row in sub.iterrows():
+        eid = row.get(COL_EVIDENCE_ID)
+        has_eid = eid is not None and isinstance(eid, str) \
+            and not pd.isna(eid)
+        av = row.get("available_at")
+        has_av = av is not None and not pd.isna(av)
+        eb = row.get(COL_EVIDENCE_BATCH_ID)
+        has_eb = eb is not None and not pd.isna(eb)
+        if has_eid and not has_av:
+            raise ProvenanceError(
+                f"{idx}: availability_evidence_id present but "
+                f"available_at is null")
+        if has_av and not has_eid and COL_EVIDENCE_ID in df.columns:
+            # Legacy/manual availability without registry id: allowed,
+            # but it can never claim evidence-batch provenance.
+            pass
+        if has_eid and not has_eb:
+            raise ProvenanceError(
+                f"{idx}: availability_evidence_id present but "
+                f"evidence_batch_id is null")
+        if has_eb:
+            if str(eb) not in set(known_batch_ids):
+                raise ProvenanceError(
+                    f"{idx}: evidence_batch_id {eb!r} does not resolve "
+                    f"to a recorded acquisition batch")
 
 
 def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
@@ -403,18 +525,26 @@ def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
     inputs must have a unique, non-null index — duplicates inside either
     input are Case C (ambiguous identity) and raise ProvenanceError.
 
-    Returns ``(merged_df, conflicts)`` where ``conflicts`` is a list of
-    audit records for the manifest conflict ledger:
+    Returns ``(merged_df, conflicts, evidence_records)``:
+
+    - ``conflicts``: audit records for the manifest conflict ledger.
+    - ``evidence_records``: every distinct availability-evidence record
+      observed in the inputs (canonical AND non-canonical), so the
+      manifest evidence registry preserves all independently recorded
+      evidence for the exact observation — not just the canonical one.
 
     - **Exact duplicate** (identical market-data payload): rows are
-      merged; earliest valid availability evidence is preserved with its
-      basis/ref; latest acquisition provenance wins the row shell; the
-      superseded batch_ids are recorded in the ledger.
+      merged; earliest valid availability evidence is preserved WITH
+      its own evidence provenance (``evidence_batch_id`` /
+      ``availability_evidence_id`` — the batch that produced the
+      evidence, which may differ from the surviving ``batch_id``);
+      latest acquisition provenance wins the row shell; superseded
+      batch_ids are recorded in the ledger.
     - **Conflicting observation** (same key, different payload): the
       EXISTING stored observation is kept unchanged (fail-safe: no
       silent overwrite, no availability inheritance across payloads)
-      and a conflict record is appended for audit. Resolution is
-      deterministic — it never depends on input row order.
+      and a conflict record — including BOTH sides' full evidence
+      provenance — is appended for audit. Resolution is deterministic.
     """
     for label, df in (("existing", existing), ("new", new)):
         if df.index.has_duplicates:
@@ -429,6 +559,20 @@ def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
                 f"event-time keys")
 
     conflicts = []
+    evidence_records = {}
+
+    def _evidence_of(row, key):
+        """Register the row's availability evidence (if any)."""
+        eid = row.get(COL_EVIDENCE_ID)
+        if eid is None or (not isinstance(eid, str)) or pd.isna(eid):
+            return None
+        eid = str(eid)
+        if eid in evidence_records:
+            return evidence_records[eid]
+        rec = _evidence_record(row, key, dataset)
+        evidence_records[eid] = rec
+        return rec
+
     ex_sorted = existing.sort_index()
     new_sorted = new.sort_index()
     common = ex_sorted.index.intersection(new_sorted.index)
@@ -439,6 +583,10 @@ def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
         nr = new_sorted.loc[key]
         if isinstance(er, pd.DataFrame):  # defensive; index unique above
             er, nr = er.iloc[0], nr.iloc[0]
+        # Register BOTH sides' availability evidence before any merge
+        # decision — non-canonical evidence must survive in the registry.
+        _evidence_of(er, key)
+        _evidence_of(nr, key)
         # Payload identity requires the same payload column set; schema
         # drift between the two observations is itself a conflict.
         e_cols = [c for c in er.index if c not in PROVENANCE_COLUMNS]
@@ -468,17 +616,41 @@ def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
         else:
             # Conflicting payloads (or schema drift): keep existing,
             # audit the conflict. Never inherit availability across
-            # different payloads.
+            # different payloads. BOTH sides' evidence stays auditable.
             conflicts.append({
                 "dataset": dataset, "event_time": str(key),
                 "existing_payload_sha256": e_hash,
                 "new_payload_sha256": n_hash,
                 "existing_batch_id": str(er.get(COL_BATCH_ID) or ""),
                 "new_batch_id": str(nr.get(COL_BATCH_ID) or ""),
+                "existing_ingested_at": str(er.get(COL_INGESTED_AT))
+                    if pd.notna(er.get(COL_INGESTED_AT)) else None,
+                "new_ingested_at": str(nr.get(COL_INGESTED_AT))
+                    if pd.notna(nr.get(COL_INGESTED_AT)) else None,
                 "existing_available_at": str(er.get("available_at"))
                     if pd.notna(er.get("available_at")) else None,
                 "new_available_at": str(nr.get("available_at"))
                     if pd.notna(nr.get("available_at")) else None,
+                "existing_available_basis": str(
+                    er.get(COL_AVAILABLE_BASIS) or "")
+                    if pd.notna(er.get(COL_AVAILABLE_BASIS)) else None,
+                "new_available_basis": str(
+                    nr.get(COL_AVAILABLE_BASIS) or "")
+                    if pd.notna(nr.get(COL_AVAILABLE_BASIS)) else None,
+                "existing_available_ref": str(er.get(COL_AVAILABLE_REF))
+                    if pd.notna(er.get(COL_AVAILABLE_REF)) else None,
+                "new_available_ref": str(nr.get(COL_AVAILABLE_REF))
+                    if pd.notna(nr.get(COL_AVAILABLE_REF)) else None,
+                "existing_evidence_id": str(er.get(COL_EVIDENCE_ID))
+                    if pd.notna(er.get(COL_EVIDENCE_ID)) else None,
+                "new_evidence_id": str(nr.get(COL_EVIDENCE_ID))
+                    if pd.notna(nr.get(COL_EVIDENCE_ID)) else None,
+                "existing_evidence_batch_id": str(
+                    er.get(COL_EVIDENCE_BATCH_ID) or "")
+                    if pd.notna(er.get(COL_EVIDENCE_BATCH_ID)) else None,
+                "new_evidence_batch_id": str(
+                    nr.get(COL_EVIDENCE_BATCH_ID) or "")
+                    if pd.notna(nr.get(COL_EVIDENCE_BATCH_ID)) else None,
                 "reason": "payload_conflict",
                 "resolution": "kept_existing",
             })
@@ -498,4 +670,12 @@ def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
         rep_df.index = pd.Index(rep_keys, name=merged.index.name)
         merged = pd.concat([merged, rep_df])
     merged = merged[~merged.index.duplicated(keep="last")].sort_index()
-    return merged, conflicts
+
+    # Register canonical evidence on surviving rows not covered above
+    # (existing-only rows and non-overlapping new rows).
+    if COL_EVIDENCE_ID in merged.columns:
+        ev_mask = merged[COL_EVIDENCE_ID].notna()
+        for idx, row in merged[ev_mask].iterrows():
+            _evidence_of(row, idx)
+
+    return merged, conflicts, list(evidence_records.values())

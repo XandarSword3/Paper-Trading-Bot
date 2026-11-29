@@ -57,6 +57,7 @@ def update_manifest(
     extra: dict | None = None,
     batches: dict | None = None,
     conflicts: list | None = None,
+    evidence: list | None = None,
 ) -> None:
     with open(parquet_path, "rb") as f:
         file_hash = hashlib.sha256(f.read()).hexdigest()
@@ -122,6 +123,21 @@ def update_manifest(
                 ledger.append(rec)
                 seen.add(key)
         prov["conflicts"] = ledger
+
+    # Evidence registry: immutable availability-evidence records keyed by
+    # evidence_id. Same id + same content is idempotent; same id with
+    # different content is rejected.
+    if evidence:
+        registry = dict(prov.get("evidence") or {})
+        for rec in evidence:
+            eid = rec["evidence_id"]
+            existing = registry.get(eid)
+            if existing is not None and dict(existing) != dict(rec):
+                raise provenance.ProvenanceError(
+                    f"evidence_id {eid} already registered with different "
+                    f"content; evidence records are immutable")
+            registry[eid] = dict(rec)
+        prov["evidence"] = registry
 
     entry["provenance"] = prov
 
