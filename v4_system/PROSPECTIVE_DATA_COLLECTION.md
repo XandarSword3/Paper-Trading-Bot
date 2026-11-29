@@ -52,7 +52,10 @@ At startup the recorder writes `_state/session.json` containing the
 session id, pid, start time, schema version, stream list, and a clock
 health snapshot. `_state/clock.json` records the result of
 `w32tm /query /status` (source, last successful sync, stratum, poll
-interval). When the sync status cannot be established the record says
+interval) and is a **live health record**: a daemon thread refreshes it
+every 15 minutes (`CLOCK_REFRESH_SECONDS`) while the recorder runs, so
+the watchdog's 2-hour staleness check measures recorder liveness, not
+startup age. When the sync status cannot be established the record says
 `"status": "unavailable"` — no confidence is fabricated. The recorder
 never modifies system time configuration.
 

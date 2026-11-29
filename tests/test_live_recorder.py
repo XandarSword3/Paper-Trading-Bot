@@ -633,3 +633,23 @@ def test_clock_health_returns_record():
     rec = lr.clock_health(timeout=10)
     assert rec["checked_at"].endswith("+00:00")
     assert rec["status"] in ("ok", "error", "unavailable")
+
+
+def test_clock_refresher_rewrites_clock_json(tmp_path, monkeypatch):
+    """clock.json is a live health record: the refresher must rewrite it
+    periodically so the watchdog's 2h staleness check cannot false-fire
+    on a healthy long-running recorder."""
+    monkeypatch.setattr(lr, "CLOCK_REFRESH_SECONDS", 0.05)
+    monkeypatch.setattr(lr, "clock_health",
+                        lambda timeout=5.0: {"checked_at": lr._iso(lr._utcnow()),
+                                             "status": "ok", "detail": None})
+    stop = __import__("threading").Event()
+    t = __import__("threading").Thread(
+        target=lr._clock_refresher, args=(tmp_path, stop), daemon=True)
+    t.start()
+    import time as _t
+    _t.sleep(0.2)
+    stop.set()
+    t.join(timeout=2)
+    clock = json.loads((tmp_path / "_state" / "clock.json").read_text())
+    assert clock["status"] == "ok"

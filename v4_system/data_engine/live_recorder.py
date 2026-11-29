@@ -186,6 +186,24 @@ def _write_clock_health(data_dir: Path) -> None:
     os.replace(tmp, path)
 
 
+CLOCK_REFRESH_SECONDS = 900.0  # well under the watchdog's 2h stale limit
+
+
+def _clock_refresher(data_dir: Path, stop: threading.Event) -> None:
+    """Periodically refresh _state/clock.json while the recorder runs.
+
+    clock.json is a LIVE health record, not a startup snapshot: the
+    watchdog alerts when checked_at is older than 2h, so a healthy
+    long-running recorder must keep it fresh. Refresh failures are logged
+    and retried on the next cycle — they never affect recording.
+    """
+    while not stop.wait(CLOCK_REFRESH_SECONDS):
+        try:
+            _write_clock_health(data_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("clock health refresh failed: %s", exc)
+
+
 BINANCE_LIQ_URL = "wss://fstream.binance.com/market/ws/!forceOrder@arr"
 BINANCE_BOOK_URL = (
     "wss://fstream.binance.com/public/stream?streams="
@@ -950,6 +968,11 @@ def main() -> None:
                                 name=r.name, daemon=True) for r in recorders]
     for t in threads:
         t.start()
+    clock_stop = threading.Event()
+    clock_thread = threading.Thread(target=_clock_refresher,
+                                    args=(DATA_DIR, clock_stop),
+                                    name="clock-health", daemon=True)
+    clock_thread.start()
     logger.info("Recorder started: %s -> %s", [r.name for r in recorders], DATA_DIR)
     try:
         for t in threads:
@@ -961,6 +984,8 @@ def main() -> None:
         for t in threads:
             t.join(timeout=10)
 
+    clock_stop.set()
+    clock_thread.join(timeout=5)
     lock.release()
     for r in recorders:
         logger.info("%s: %d messages recorded", r.name, r.msg_count)
