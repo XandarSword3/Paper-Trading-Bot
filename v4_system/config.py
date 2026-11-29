@@ -13,6 +13,9 @@ UNIVERSE_REGISTRY_DIR = os.path.join(DATA_DIR, "universe_registry")
 # WP-04 shared feature store (Parquet batches + JSON manifest; derived features, not market data).
 FEATURE_STORE_DIR = os.path.join(DATA_DIR, "feature_store")
 
+# WP-07 portfolio backtester run artifacts (Parquet + JSON manifest; simulation outputs, not market data).
+BACKTEST_DIR = os.path.join(DATA_DIR, "backtests")
+
 # Binance USDⓈ-M futures (perp) and spot REST base URLs.
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
