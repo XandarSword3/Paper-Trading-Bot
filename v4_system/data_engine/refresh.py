@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from v4_system.data_engine import pit, store
+from v4_system.data_engine import pit, provenance, store
 from v4_system.data_engine.agg_trades import fetch_agg_trades  # noqa: F401  (documented: no bulk refresh)
 from v4_system.data_engine.funding import fetch_funding_history
 from v4_system.data_engine.klines import (fetch_index_price_klines,
@@ -54,6 +54,22 @@ KLINE_FETCHERS = {
 
 def _now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC")
+
+
+def _stamp_new_rows(new: pd.DataFrame, *, source: str, endpoint: str,
+                    method: str) -> tuple[pd.DataFrame, dict | None]:
+    """Stamp freshly fetched rows with a new acquisition batch.
+
+    Returns (stamped_df, batches_map). Only the NEW observations are
+    stamped — existing stored rows keep their original provenance.
+    An empty fetch yields no batch (nothing was acquired).
+    """
+    if len(new) == 0:
+        return new, None
+    batch = provenance.new_batch(source=source, source_type="rest_api",
+                                 endpoint=endpoint, method=method)
+    stamped = provenance.stamp_rows(new, batch)
+    return stamped, {batch.batch_id: batch.to_dict()}
 
 
 def _merge(existing: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
@@ -113,6 +129,12 @@ def refresh_klines_dataset(name: str, symbol: str, interval: str,
                                end=as_of, client=client)
     # Never persist an unfinished candle, even if the exchange returned one.
     new = pit.drop_unfinished_candles(new, interval, as_of)
+    endpoint = {"perp": "fapi/v1/klines", "spot": "api/v3/klines",
+                "mark": "fapi/v1/markPriceKlines",
+                "index": "fapi/v1/indexPriceKlines"}[kind]
+    new, batches = _stamp_new_rows(
+        new, source=f"{kind} klines tail refresh {symbol} {interval}",
+        endpoint=endpoint, method="tail_refresh")
     merged = _merge(existing, new)
     merged = pit.drop_unfinished_candles(merged, interval, as_of)
 
@@ -127,7 +149,7 @@ def refresh_klines_dataset(name: str, symbol: str, interval: str,
     store.save(merged, name,
                source=f"refresh tail of {name}", symbol=symbol,
                timeframe=interval,
-               extra={"refresh": report})
+               extra={"refresh": report}, batches=batches)
     return report
 
 
@@ -142,6 +164,9 @@ def refresh_funding_dataset(name: str, symbol: str,
     fetch_start = existing.index[-1] - overlap
     new = fetch_funding_history(symbol, start=fetch_start, end=as_of,
                                 client=client)
+    new, batches = _stamp_new_rows(
+        new, source=f"funding tail refresh {symbol}",
+        endpoint="fapi/v1/fundingRate", method="tail_refresh")
     merged = _merge(existing, new)
     report = {"dataset": name, "symbol": symbol, "as_of": str(as_of),
               "fetched_rows": int(len(new)),
@@ -150,7 +175,8 @@ def refresh_funding_dataset(name: str, symbol: str,
               "start": str(merged.index[0]), "end": str(merged.index[-1]),
               "refreshed_at": _now().isoformat()}
     store.save(merged, name, source=f"refresh tail of {name}", symbol=symbol,
-               timeframe="funding", extra={"refresh": report})
+               timeframe="funding", extra={"refresh": report},
+               batches=batches)
     return report
 
 
@@ -168,6 +194,9 @@ def refresh_oi_dataset(name: str, symbol: str, period: str = "1h",
     new = fetch_open_interest_hist(symbol, period=period, days=29,
                                    client=client)
     new = new[new.index <= as_of]
+    new, batches = _stamp_new_rows(
+        new, source=f"open-interest tail refresh {symbol} {period}",
+        endpoint="futures/data/openInterestHist", method="tail_refresh")
     merged = _merge(existing, new)
     report = {"dataset": name, "symbol": symbol, "period": period,
               "as_of": str(as_of), "fetched_rows": int(len(new)),
@@ -177,7 +206,7 @@ def refresh_oi_dataset(name: str, symbol: str, period: str = "1h",
               "refreshed_at": _now().isoformat()}
     store.save(merged, name,
                source=f"refresh tail of {name}", symbol=symbol,
-               timeframe=period, extra={"refresh": report})
+               timeframe=period, extra={"refresh": report}, batches=batches)
     return report
 
 

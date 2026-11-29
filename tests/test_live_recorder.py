@@ -559,6 +559,12 @@ def test_data_dir_cli_option_redirects_output(tmp_path, monkeypatch):
     monkeypatch.setattr(lr, "build_recorders", lambda flush_seconds: [])
     monkeypatch.setattr(sys, "argv",
                         ["live_recorder.py", "--data-dir", str(tmp_path)])
-    lr.main()
-    assert lr.DATA_DIR == tmp_path
-    assert tmp_path.exists()
+    orig_data_dir = lr.DATA_DIR
+    try:
+        lr.main()
+        assert lr.DATA_DIR == tmp_path
+        assert tmp_path.exists()
+    finally:
+        # main() rebinds the module global; restore so later tests are
+        # not polluted by this redirect.
+        lr.DATA_DIR = orig_data_dir

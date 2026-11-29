@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from v4_system.config import MANIFEST_PATH
+from v4_system.data_engine import provenance
 
 
 def _load() -> dict:
@@ -27,6 +28,24 @@ def _load() -> dict:
     return {}
 
 
+def read_entry(name: str) -> dict | None:
+    """Return the manifest entry for ``name`` (or None if absent)."""
+    return _load().get(name)
+
+
+def read_provenance(name: str) -> dict | None:
+    """Return the ``provenance`` block of ``name``'s manifest entry.
+
+    None means the dataset predates the provenance schema (legacy) or
+    has no recorded acquisition batches.
+    """
+    entry = read_entry(name)
+    if not entry:
+        return None
+    prov = entry.get("provenance")
+    return dict(prov) if isinstance(prov, dict) else None
+
+
 def update_manifest(
     name: str,
     df: pd.DataFrame,
@@ -36,6 +55,7 @@ def update_manifest(
     symbol: str,
     timeframe: str | None = None,
     extra: dict | None = None,
+    batches: dict | None = None,
 ) -> None:
     with open(parquet_path, "rb") as f:
         file_hash = hashlib.sha256(f.read()).hexdigest()
@@ -53,6 +73,32 @@ def update_manifest(
     }
     if extra:
         entry.update(extra)
+
+    # Provenance block: every save emits the current schema version and
+    # accumulates immutable acquisition-batch records. Existing batches
+    # are preserved verbatim; a conflicting re-submission of the same
+    # batch_id raises (batch records are immutable).
+    prev_prov = (manifest.get(name) or {}).get("provenance")
+    prov = dict(prev_prov or {})
+    if prov:
+        version = int(prov.get("schema_version", 0) or 0)
+        if version > provenance.PROVENANCE_SCHEMA_VERSION:
+            raise provenance.ProvenanceError(
+                f"manifest provenance schema_version {version} is newer "
+                f"than supported {provenance.PROVENANCE_SCHEMA_VERSION}")
+    prov["schema_version"] = provenance.PROVENANCE_SCHEMA_VERSION
+    batch_map = dict(prov.get("batches") or {})
+    for batch_id, batch_dict in (batches or {}).items():
+        validated = provenance.validate_batch_dict(batch_dict)
+        existing = batch_map.get(batch_id)
+        if existing is not None and dict(existing) != validated:
+            raise provenance.ProvenanceError(
+                f"batch_id {batch_id} already recorded with different "
+                f"content; batch records are immutable")
+        batch_map[batch_id] = validated
+    prov["batches"] = batch_map
+    entry["provenance"] = prov
+
     manifest[name] = entry
 
     os.makedirs(os.path.dirname(MANIFEST_PATH), exist_ok=True)

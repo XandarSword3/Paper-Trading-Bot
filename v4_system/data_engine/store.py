@@ -26,8 +26,8 @@ import os
 import pandas as pd
 
 from v4_system.config import DATA_DIR, MANIFEST_PATH
-from v4_system.data_engine import pit
-from v4_system.data_engine.manifest import update_manifest
+from v4_system.data_engine import pit, provenance
+from v4_system.data_engine.manifest import (read_provenance, update_manifest)
 
 TF_DELTA = {
     "1m": pd.Timedelta(minutes=1),
@@ -94,18 +94,40 @@ def _timeframe_for(name: str) -> str | None:
 
 def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
          timeframe: str | None = None, extra: dict | None = None,
-         available_at=None) -> str:
+         available_at=None, batches: dict | None = None) -> str:
     """Persist ``df`` atomically and update the manifest.
 
     ``available_at`` (optional): scalar timestamp or Series aligned with
     ``df`` recording when each observation became available to this
     system. When omitted, no availability is recorded (unknown -> NaT),
     which strict PIT loading will reject. Historical bulk downloads
-    should leave this unset.
+    should leave this unset. This function NEVER derives availability
+    from event time or ingestion time.
+
+    ``batches`` (optional): mapping ``batch_id -> batch dict`` for
+    acquisition batches referenced by the dataframe's ``batch_id``
+    column (see data_engine.provenance). Batch records are merged
+    immutably into the manifest's ``provenance`` block. Every
+    ``batch_id`` present in ``df`` must resolve to a recorded batch —
+    either previously recorded or supplied here — otherwise the save is
+    rejected. Rows without ``batch_id`` (legacy data) are allowed; their
+    ingestion provenance is simply unknown.
     """
     if available_at is not None:
         df = df.copy()
         df["available_at"] = available_at
+
+    # Resolve the set of batch_ids the rows may reference: previously
+    # recorded batches plus the ones supplied with this save.
+    known = set()
+    prev_prov = read_provenance(name)
+    if prev_prov:
+        known |= set(provenance.batches_from_manifest_provenance(prev_prov))
+    for batch_id, batch_dict in (batches or {}).items():
+        provenance.validate_batch_dict(batch_dict)
+        known.add(batch_id)
+    provenance.validate_rows_against_batches(df, known)
+
     os.makedirs(DATA_DIR, exist_ok=True)
     path = dataset_path(name)
     tmp = f"{path}.tmp-{os.getpid()}-{next(_tmp_seq)}"
@@ -127,7 +149,7 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
     # above this point.
     os.replace(tmp, path)
     update_manifest(name, df, path, source=source, symbol=symbol,
-                    timeframe=timeframe, extra=extra)
+                    timeframe=timeframe, extra=extra, batches=batches)
     return path
 
 
@@ -159,6 +181,16 @@ def load(name: str, as_of=None, *, strict: bool = True) -> pd.DataFrame:
                               timeframe=tf if kind == "candle" else None,
                               strict=strict)
     return df
+
+
+def load_provenance(name: str) -> dict | None:
+    """Return the manifest ``provenance`` block for ``name``.
+
+    None means the dataset predates the provenance schema (legacy) or
+    has no recorded acquisition batches. The block contains
+    ``schema_version`` and ``batches`` (batch_id -> batch record).
+    """
+    return read_provenance(name)
 
 
 def load_many(names, as_of, *, strict: bool = True) -> dict:
