@@ -16,6 +16,9 @@ FEATURE_STORE_DIR = os.path.join(DATA_DIR, "feature_store")
 # WP-07 portfolio backtester run artifacts (Parquet + JSON manifest; simulation outputs, not market data).
 BACKTEST_DIR = os.path.join(DATA_DIR, "backtests")
 
+# WP-08 regime-state outputs (Parquet + JSON manifest; derived state records, not market data).
+REGIME_DIR = os.path.join(DATA_DIR, "regime")
+
 # Binance USDⓈ-M futures (perp) and spot REST base URLs.
 FAPI_BASE = "https://fapi.binance.com"
 SPOT_BASE = "https://api.binance.com"
