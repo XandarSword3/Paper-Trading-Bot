@@ -72,12 +72,16 @@ def _stamp_new_rows(new: pd.DataFrame, *, source: str, endpoint: str,
     return stamped, {batch.batch_id: batch.to_dict()}
 
 
-def _merge(existing: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
-    """Concatenate, deduplicate on the event-time index (keep newest),
-    and restore chronological order."""
-    merged = pd.concat([existing, new])
-    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
-    return merged
+def _merge(existing: pd.DataFrame, new: pd.DataFrame,
+           dataset: str = "") -> tuple:
+    """Provenance-aware merge: returns (merged_df, conflict_records).
+
+    Delegates to ``provenance.merge_observations`` — exact duplicates
+    merge provenance (earliest valid availability evidence preserved),
+    conflicting payloads keep the existing observation and are audited
+    in the manifest conflict ledger. Ambiguous identity raises.
+    """
+    return provenance.merge_observations(existing, new, dataset=dataset)
 
 
 def _tail_report(merged: pd.DataFrame, as_of: pd.Timestamp,
@@ -135,7 +139,7 @@ def refresh_klines_dataset(name: str, symbol: str, interval: str,
     new, batches = _stamp_new_rows(
         new, source=f"{kind} klines tail refresh {symbol} {interval}",
         endpoint=endpoint, method="tail_refresh")
-    merged = _merge(existing, new)
+    merged, conflicts = _merge(existing, new, dataset=name)
     merged = pit.drop_unfinished_candles(merged, interval, as_of)
 
     report = _tail_report(merged, as_of, interval)
@@ -149,7 +153,8 @@ def refresh_klines_dataset(name: str, symbol: str, interval: str,
     store.save(merged, name,
                source=f"refresh tail of {name}", symbol=symbol,
                timeframe=interval,
-               extra={"refresh": report}, batches=batches)
+               extra={"refresh": report}, batches=batches,
+               conflicts=conflicts)
     return report
 
 
@@ -167,7 +172,7 @@ def refresh_funding_dataset(name: str, symbol: str,
     new, batches = _stamp_new_rows(
         new, source=f"funding tail refresh {symbol}",
         endpoint="fapi/v1/fundingRate", method="tail_refresh")
-    merged = _merge(existing, new)
+    merged, conflicts = _merge(existing, new, dataset=name)
     report = {"dataset": name, "symbol": symbol, "as_of": str(as_of),
               "fetched_rows": int(len(new)),
               "added_rows": int(len(merged) - len(existing)),
@@ -176,7 +181,7 @@ def refresh_funding_dataset(name: str, symbol: str,
               "refreshed_at": _now().isoformat()}
     store.save(merged, name, source=f"refresh tail of {name}", symbol=symbol,
                timeframe="funding", extra={"refresh": report},
-               batches=batches)
+               batches=batches, conflicts=conflicts)
     return report
 
 
@@ -197,7 +202,7 @@ def refresh_oi_dataset(name: str, symbol: str, period: str = "1h",
     new, batches = _stamp_new_rows(
         new, source=f"open-interest tail refresh {symbol} {period}",
         endpoint="futures/data/openInterestHist", method="tail_refresh")
-    merged = _merge(existing, new)
+    merged, conflicts = _merge(existing, new, dataset=name)
     report = {"dataset": name, "symbol": symbol, "period": period,
               "as_of": str(as_of), "fetched_rows": int(len(new)),
               "added_rows": int(len(merged) - len(existing)),
@@ -206,7 +211,8 @@ def refresh_oi_dataset(name: str, symbol: str, period: str = "1h",
               "refreshed_at": _now().isoformat()}
     store.save(merged, name,
                source=f"refresh tail of {name}", symbol=symbol,
-               timeframe=period, extra={"refresh": report}, batches=batches)
+               timeframe=period, extra={"refresh": report}, batches=batches,
+               conflicts=conflicts)
     return report
 
 

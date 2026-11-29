@@ -366,3 +366,233 @@ def test_load_many_common_cutoff_unchanged(store_dir):
                           as_of=T0 + pd.Timedelta(hours=2), strict=False)
     assert len(out["BTCUSDT_perp_1h"]) == 2
     assert len(out["BTCUSDT_funding"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# WP-A follow-up: observation identity and conflict resolution
+# ---------------------------------------------------------------------------
+
+def _obs_df(times, close=1.0, **extra):
+    idx = pd.DatetimeIndex(times, tz="UTC")
+    data = {"close": [close] * len(idx)}
+    data.update(extra)
+    return pd.DataFrame(data, index=idx)
+
+
+def _stamped(df, batch, **kw):
+    return provenance.stamp_rows(df, batch, **kw)
+
+
+# -- exact duplicates --------------------------------------------------------
+
+def test_exact_dup_known_vs_unknown_availability():
+    """Identical payload: known availability evidence is preserved even
+    when the duplicate carries none."""
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0]), b1, available_at=T0,
+                  available_basis="receipt", available_ref="recv-1")
+    new = _stamped(_obs_df([T0]), b2)  # same payload, no availability
+    merged, conflicts = provenance.merge_observations(ex, new,
+                                                      dataset="d")
+    row = merged.loc[T0]
+    assert row["available_at"] == T0
+    assert row["available_basis"] == "receipt"
+    assert row["available_ref"] == "recv-1"
+    assert row["batch_id"] == b2.batch_id  # latest acquisition wins shell
+    assert any(c["reason"] == "exact_duplicate_merged" for c in conflicts)
+
+
+def test_exact_dup_two_receipt_evidences_earliest_wins():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    t_early = T0 + pd.Timedelta(minutes=5)
+    t_late = T0 + pd.Timedelta(minutes=50)
+    ex = _stamped(_obs_df([T0]), b1, available_at=t_late,
+                  available_basis="receipt", available_ref="recv-late")
+    new = _stamped(_obs_df([T0]), b2, available_at=t_early,
+                   available_basis="receipt", available_ref="recv-early")
+    merged, _ = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["available_at"] == t_early
+    assert row["available_ref"] == "recv-early"
+
+
+def test_exact_dup_two_publication_timestamps():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0]), b1, available_at=T0,
+                  available_basis="exchange_published",
+                  available_ref="doc-A")
+    new = _stamped(_obs_df([T0]), b2, available_at=T0 + pd.Timedelta(hours=1),
+                   available_basis="vendor_published", available_ref="doc-B")
+    merged, _ = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["available_at"] == T0
+    assert row["available_basis"] == "exchange_published"
+    assert row["available_ref"] == "doc-A"
+
+
+def test_exact_dup_different_batches_preserves_history():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0]), b1)
+    new = _stamped(_obs_df([T0]), b2)
+    merged, conflicts = provenance.merge_observations(ex, new,
+                                                      dataset="d")
+    assert len(merged) == 1
+    rec = [c for c in conflicts if c["reason"] == "exact_duplicate_merged"]
+    assert rec and b1.batch_id in rec[0]["superseded_batch_ids"] + [rec[0]["kept_batch_id"]]
+
+
+def test_repeated_identical_refresh_is_stable():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    b3 = _batch(ingested_at=T0 + pd.Timedelta(hours=2))
+    ex = _stamped(_obs_df([T0]), b1)
+    n1 = _stamped(_obs_df([T0]), b2)
+    m1, c1 = provenance.merge_observations(ex, n1, dataset="d")
+    n2 = _stamped(_obs_df([T0]), b3)
+    m2, c2 = provenance.merge_observations(m1, n2, dataset="d")
+    assert len(m2) == 1
+    assert m2.loc[T0, "batch_id"] == b3.batch_id  # latest acquisition
+    av = m2.loc[T0].get("available_at")
+    assert av is None or pd.isna(av)
+
+
+# -- conflicting observations -------------------------------------------------
+
+def test_conflict_existing_known_incoming_unknown():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0], close=1.0), b1, available_at=T0,
+                  available_basis="receipt")
+    new = _stamped(_obs_df([T0], close=2.0), b2)  # different payload
+    merged, conflicts = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["close"] == 1.0            # existing payload kept
+    assert row["available_at"] == T0      # its evidence intact
+    assert row["batch_id"] == b1.batch_id
+    assert conflicts[0]["reason"] == "payload_conflict"
+    assert conflicts[0]["resolution"] == "kept_existing"
+
+
+def test_conflict_existing_unknown_incoming_known():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0], close=1.0), b1)
+    new = _stamped(_obs_df([T0], close=2.0), b2, available_at=T1,
+                   available_basis="receipt")
+    merged, conflicts = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["close"] == 1.0
+    av = row.get("available_at")
+    assert av is None or pd.isna(av)  # incoming evidence NOT inherited
+    assert conflicts[0]["reason"] == "payload_conflict"
+
+
+def test_conflict_both_known_never_cross_attach():
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0], close=1.0), b1, available_at=T0,
+                  available_basis="receipt", available_ref="e1")
+    new = _stamped(_obs_df([T0], close=9.0), b2, available_at=T1,
+                   available_basis="receipt", available_ref="e2")
+    merged, _ = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["close"] == 1.0
+    assert row["available_at"] == T0
+    assert row["available_ref"] == "e1"   # evidence stays with its payload
+
+
+def test_conflict_deterministic_regardless_of_order():
+    """Same inputs in swapped roles must not silently flip the winner:
+    'existing' always wins by contract, and identical inputs give
+    identical outputs."""
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0], close=1.0), b1)
+    new = _stamped(_obs_df([T0], close=2.0), b2)
+    m1, c1 = provenance.merge_observations(ex, new, dataset="d")
+    m2, c2 = provenance.merge_observations(ex.copy(), new.copy(),
+                                           dataset="d")
+    pd.testing.assert_frame_equal(m1, m2)
+    assert c1 == c2
+
+
+def test_repeated_conflicts_dedup_in_ledger(store_dir):
+    """The same conflict re-detected on successive refreshes is recorded
+    once in the manifest ledger."""
+    b1 = _batch(ingested_at=T0)
+    ex = _stamped(_obs_df([T0], close=1.0), b1)
+    store.save(ex, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+               timeframe="1h", batches={b1.batch_id: b1.to_dict()})
+    for i in range(2):
+        b = _batch(ingested_at=T1 + pd.Timedelta(hours=i))
+        new = _stamped(_obs_df([T0], close=2.0), b)
+        existing = store.load("BTCUSDT_perp_1h")
+        merged, conflicts = provenance.merge_observations(
+            existing, new, dataset="BTCUSDT_perp_1h")
+        store.save(merged, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+                   timeframe="1h",
+                   batches={b.batch_id: b.to_dict()},
+                   conflicts=conflicts)
+    prov = store.load_provenance("BTCUSDT_perp_1h")
+    payload_conflicts = [c for c in prov.get("conflicts", [])
+                         if c["reason"] == "payload_conflict"]
+    assert len(payload_conflicts) == 1  # deduplicated
+
+
+def test_ambiguous_identity_raises(store_dir):
+    df = _obs_df([T0, T0])  # duplicate index
+    with pytest.raises(provenance.ProvenanceError):
+        provenance.merge_observations(df, _obs_df([T1]), dataset="d")
+    with pytest.raises(provenance.ProvenanceError):
+        provenance.merge_observations(_obs_df([T1]), df, dataset="d")
+
+
+def test_failed_merge_leaves_store_untouched(store_dir):
+    """A ProvenanceError during merge must not partially overwrite the
+    persisted dataset (merge happens before save)."""
+    b1 = _batch(ingested_at=T0)
+    ex = _stamped(_obs_df([T0], close=1.0), b1)
+    store.save(ex, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+               timeframe="1h", batches={b1.batch_id: b1.to_dict()})
+    before = store.load("BTCUSDT_perp_1h")
+    bad = _obs_df([T0, T0])
+    with pytest.raises(provenance.ProvenanceError):
+        provenance.merge_observations(before, bad, dataset="d")
+    after = store.load("BTCUSDT_perp_1h")
+    pd.testing.assert_frame_equal(before, after)
+
+
+def test_conflict_ledger_persists_through_save(store_dir):
+    b1 = _batch(ingested_at=T0)
+    b2 = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0], close=1.0), b1)
+    new = _stamped(_obs_df([T0], close=2.0), b2)
+    merged, conflicts = provenance.merge_observations(ex, new,
+                                                      dataset="d")
+    store.save(merged, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+               timeframe="1h",
+               batches={b1.batch_id: b1.to_dict(),
+                        b2.batch_id: b2.to_dict()},
+               conflicts=conflicts)
+    prov = store.load_provenance("BTCUSDT_perp_1h")
+    assert any(c["reason"] == "payload_conflict"
+               for c in prov.get("conflicts", []))
+    # row-level batch references still resolve
+    loaded = store.load("BTCUSDT_perp_1h")
+    assert loaded["batch_id"].iloc[0] == b1.batch_id
+
+
+def test_available_ref_requires_available_at():
+    b = _batch()
+    with pytest.raises(provenance.ProvenanceError):
+        provenance.stamp_rows(_obs_df([T0]), b, available_ref="x")
+
+
+def test_event_time_quality_stamped():
+    b = _batch()
+    out = provenance.stamp_rows(_obs_df([T0]), b)
+    assert out["event_time_quality"].iloc[0] == "exchange_timestamp"

@@ -132,18 +132,93 @@ actual evidence only.
 - `update_manifest` signature is backward compatible (`batches`
   optional).
 
-## 9. Incremental refresh rules
+## 9. Observation identity and conflict resolution
+
+### Identity rule
+
+Within one parquet dataset, an observation's natural key is its
+**event-time index value** (candle open time / event timestamp). The
+dataset name encodes instrument, market kind and timeframe, so
+(dataset, event_time) is the full identity. Both merge inputs must have
+a **unique, non-null index** — duplicates inside either input are
+ambiguous identity (Case C) and raise `ProvenanceError` naming the
+dataset and offending keys. Payload schema drift between the two
+observations is treated as a conflict, never silently aligned.
+
+### Exact duplicates (identical market-data payload)
+
+`provenance.merge_observations` merges them:
+
+- The surviving row keeps the **latest acquisition provenance**
+  (`ingested_at`/`batch_id` — most recent observation of the same fact).
+- `available_at`/`available_basis`/`available_ref` take the **earliest
+  valid evidence** across all duplicates (availability is a property of
+  the information, not of the latest download). Ties break
+  deterministically: basis priority `receipt > exchange_published >
+  vendor_published`, then `batch_id`. A duplicate with no evidence never
+  erases existing evidence; if NO duplicate has evidence, availability
+  stays unknown.
+- Superseded `batch_id`s are recorded in the manifest conflict ledger
+  (`reason="exact_duplicate_merged"`).
+
+### Conflicting observations (same key, different payload)
+
+- The **existing stored observation is kept unchanged** — fail-safe:
+  no silent overwrite, and availability evidence is never inherited
+  across different payloads (a replacement never acquires the previous
+  version's `available_at`).
+- A `payload_conflict` record is appended to the manifest ledger with
+  both payload sha256 hashes, both batch_ids and both availability
+  values — the superseded observation remains fully auditable.
+- Resolution is deterministic: `existing` always wins by contract;
+  results do not depend on input row order, filesystem order or
+  randomness. There is deliberately **no source-priority rule** —
+  exchange data is treated as append-only, and a differing payload for
+  the same key is an anomaly to audit, not a revision to accept.
+- Repeated refreshes re-observing the same conflict produce the same
+  semantic ledger key and are deduplicated.
+
+### Conflict ledger
+
+`manifest.provenance.conflicts`: list of audit records, deduplicated by
+semantic key `(dataset, event_time, reason, payload hashes)`. Batch ids
+and timestamps inside a record describe the run that first detected it.
+
+## 10. Availability evidence traceability
+
+- `available_basis` classifies the evidence category;
+  **`available_ref`** (optional, written by `stamp_rows`) is a free-text
+  pointer to the specific supporting evidence (receipt field, batch id,
+  document reference). `available_ref` requires a non-null
+  `available_at`.
+- Evidence remains linked to its acquisition batch via `batch_id` →
+  `provenance.batches[batch_id]` in the manifest, and survives refreshes
+  because exact-duplicate merges preserve the earliest evidence with
+  its ref.
+- An `available_basis` value alone is NOT proof of historical
+  availability — it only states what kind of evidence the timestamp
+  claims; WP-G admission gates must verify the evidence itself.
+
+## 11. Event-time quality
+
+`stamp_rows` writes `event_time_quality` (default
+`"exchange_timestamp"`; enum: `exchange_timestamp | derived |
+unknown`). It is persisted per-row and preserved through merges as part
+of the row shell. It is a provenance label, not a confidence score.
+
+## 12. Incremental refresh rules
 
 1. Fetch new tail → stamp with a fresh `AcquisitionBatch`
    (`source_type="rest_api"`, `method="tail_refresh"`).
-2. Merge (dedup keep-last on event time).
-3. `store.save(merged, ..., batches={new_batch})` — manifest accumulates
-   all batches ever recorded for the dataset.
+2. Merge via `provenance.merge_observations` (conflict-aware; see §9).
+3. `store.save(merged, ..., batches={new_batch}, conflicts=conflicts)` —
+   manifest accumulates all batches ever recorded and appends deduped
+   conflict-ledger records.
 4. Empty fetches record no batch.
 5. Never restamp old rows; never overwrite a batch record; never assign
    the latest batch's `ingested_at` to historical rows.
 
-## 10. Limitations and unsupported inferences
+## 13. Limitations and unsupported inferences
 
 - `ingested_at`/`batch_id` exist only for rows acquired **after** this
   schema; all pre-existing rows have unknown ingestion provenance.
@@ -179,4 +254,21 @@ df = provenance.stamp_rows(raw, batch,
 ```python
 # refresh._stamp_new_rows -> stamp_rows(new, batch) with no availability
 # -> available_at remains null; strict PIT still rejects these rows.
+```
+
+**Conflicting observation (same key, different close):**
+```python
+merged, conflicts = provenance.merge_observations(existing, new,
+                                                  dataset=name)
+# existing payload kept; conflicts[0]["reason"] == "payload_conflict";
+# store.save(..., conflicts=conflicts) appends it to the manifest ledger.
+# The incoming batch's availability evidence is NOT attached to the
+# surviving payload.
+```
+
+**Exact duplicate from two batches:**
+```python
+# identical payload, batch A had receipt evidence at t1, batch B none:
+# survivor carries batch B's batch_id (latest acquisition) but keeps
+# available_at=t1 / basis=receipt / ref from batch A's evidence.
 ```

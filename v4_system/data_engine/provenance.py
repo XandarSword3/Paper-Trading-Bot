@@ -41,6 +41,8 @@ newer-than-supported versions on write.
 """
 from __future__ import annotations
 
+import hashlib
+import json as _json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -79,6 +81,15 @@ SOURCE_TYPES = (
 COL_BATCH_ID = "batch_id"
 COL_INGESTED_AT = "ingested_at"
 COL_AVAILABLE_BASIS = "available_basis"
+COL_AVAILABLE_REF = "available_ref"
+COL_EVENT_TIME_QUALITY = "event_time_quality"
+
+# Columns that are provenance metadata, NOT market-data payload. Payload
+# comparisons for conflict detection exclude exactly these.
+PROVENANCE_COLUMNS = frozenset({
+    COL_BATCH_ID, COL_INGESTED_AT, COL_AVAILABLE_BASIS,
+    COL_AVAILABLE_REF, COL_EVENT_TIME_QUALITY, "available_at",
+})
 
 
 class ProvenanceError(ValueError):
@@ -189,23 +200,32 @@ def validate_batch_dict(d: Mapping[str, Any]) -> dict[str, Any]:
 
 def stamp_rows(df: pd.DataFrame, batch: AcquisitionBatch,
                *, available_at=None,
-               available_basis: Optional[str] = None) -> pd.DataFrame:
+               available_basis: Optional[str] = None,
+               available_ref: Optional[str] = None,
+               event_time_quality: str = "exchange_timestamp") -> pd.DataFrame:
     """Return ``df`` with per-row ingestion provenance columns added.
 
-    Sets ``ingested_at`` (batch ingestion time, UTC) and ``batch_id`` on
-    every row of ``df``. The caller MUST pass only the newly acquired
-    observations — this function does not merge with existing data.
+    Sets ``ingested_at`` (batch ingestion time, UTC), ``batch_id`` and
+    ``event_time_quality`` on every row of ``df``. The caller MUST pass
+    only the newly acquired observations — this function does not merge
+    with existing data.
 
-    Optionally sets ``available_at`` / ``available_basis`` — but ONLY
-    when real availability evidence exists. ``available_basis`` must be
-    one of AVAILABILITY_BASES; ``"unknown"`` requires ``available_at``
-    to be None/NaT. This function never invents availability.
+    Optionally sets ``available_at`` / ``available_basis`` /
+    ``available_ref`` — but ONLY when real availability evidence
+    exists. ``available_basis`` must be one of AVAILABILITY_BASES;
+    ``"unknown"`` requires ``available_at`` to be None/NaT.
+    ``available_ref`` is a free-text pointer to the supporting evidence
+    (e.g. a batch id, receipt field name, or document reference) — it
+    identifies WHICH evidence backs the timestamp, which the basis
+    category alone cannot. This function never invents availability.
     """
     validate_batch(batch)
     out = df.copy()
     out[COL_INGESTED_AT] = pd.Timestamp(batch.ingested_at)
     out[COL_BATCH_ID] = batch.batch_id
-    if available_at is not None or available_basis is not None:
+    out[COL_EVENT_TIME_QUALITY] = event_time_quality
+    if available_at is not None or available_basis is not None \
+            or available_ref is not None:
         basis = available_basis or "unknown"
         if basis not in AVAILABILITY_BASES:
             raise ProvenanceError(
@@ -216,8 +236,13 @@ def stamp_rows(df: pd.DataFrame, batch: AcquisitionBatch,
         if basis != "unknown" and available_at is None:
             raise ProvenanceError(
                 f"available_basis={basis!r} requires a non-null available_at")
+        if available_ref is not None and available_at is None:
+            raise ProvenanceError(
+                "available_ref requires a non-null available_at")
         out["available_at"] = available_at
         out[COL_AVAILABLE_BASIS] = basis
+        if available_ref is not None:
+            out[COL_AVAILABLE_REF] = available_ref
     return out
 
 
@@ -289,3 +314,188 @@ def validate_rows_against_batches(df: pd.DataFrame,
     if missing:
         raise ProvenanceError(
             f"dataset rows reference unrecorded batch_ids: {sorted(missing)}")
+
+
+# ---------------------------------------------------------------------------
+# Observation identity and conflict-aware merge (WP-A follow-up)
+# ---------------------------------------------------------------------------
+
+
+def payload_columns(df: pd.DataFrame) -> list:
+    """Market-data columns of ``df`` (everything except provenance)."""
+    return [c for c in df.columns if c not in PROVENANCE_COLUMNS]
+
+
+def payload_hash(row: pd.Series, cols: list) -> str:
+    """Deterministic sha256 of a row's market-data payload."""
+    payload = {c: _json.dumps(row[c], default=str, sort_keys=True)
+               for c in cols}
+    return hashlib.sha256(
+        _json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _avail_key(row: pd.Series):
+    """Sort key for availability evidence: (has_ts, -ts_as_ns, basis_rank).
+
+    Earlier valid evidence wins; ties break deterministically by basis
+    priority (receipt > exchange_published > vendor_published) then by
+    batch_id. 'unknown' basis never supplies a timestamp.
+    """
+    av = row.get("available_at")
+    if av is None or (isinstance(av, float) and pd.isna(av)) \
+            or pd.isna(av):
+        return (0, 0, 9, "")
+    ts = pd.Timestamp(av)
+    basis = str(row.get(COL_AVAILABLE_BASIS) or "unknown")
+    rank = {"receipt": 0, "exchange_published": 1,
+            "vendor_published": 2}.get(basis, 3)
+    # max() semantics: has-evidence first, then EARLIEST ts (via -ns),
+    # then strongest basis (via -rank: receipt=0 beats vendor=2).
+    return (1, -ts.value, -rank, str(row.get(COL_BATCH_ID) or ""))
+
+
+def _merge_exact_duplicate(rows: list) -> pd.Series:
+    """Merge identical-payload observations, preserving best evidence.
+
+    The surviving row keeps the LATEST acquisition provenance
+    (ingested_at/batch_id — most recent observation of the same fact)
+    while ``available_at``/``available_basis``/``available_ref`` take the
+    EARLIEST valid evidence across all duplicates (availability is a
+    property of the information, not of the latest download). Ties are
+    broken deterministically by basis priority then batch_id.
+    """
+    # Latest acquisition wins the row shell.
+    def acq_key(r):
+        ing = r.get(COL_INGESTED_AT)
+        ing_ns = pd.Timestamp(ing).value if ing is not None \
+            and not pd.isna(ing) else -(10**30)
+        return (ing_ns, str(r.get(COL_BATCH_ID) or ""))
+    survivor = max(rows, key=acq_key)
+    out = survivor.copy()
+    # Earliest valid availability evidence across duplicates: max() on
+    # (has_evidence, -timestamp_ns, -basis_rank...) prefers rows WITH
+    # evidence, then the earliest timestamp, then basis priority.
+    best = max(rows, key=_avail_key)
+    if _avail_key(best)[0] == 1:
+        out["available_at"] = best.get("available_at")
+        out[COL_AVAILABLE_BASIS] = best.get(COL_AVAILABLE_BASIS)
+        if COL_AVAILABLE_REF in best.index \
+                and pd.notna(best.get(COL_AVAILABLE_REF)):
+            out[COL_AVAILABLE_REF] = best.get(COL_AVAILABLE_REF)
+        elif COL_AVAILABLE_REF in out.index:
+            out[COL_AVAILABLE_REF] = pd.NA
+    else:
+        # No valid evidence anywhere -> availability stays unknown.
+        out["available_at"] = pd.NaT if "available_at" in out.index else pd.NaT
+        out[COL_AVAILABLE_BASIS] = "unknown"
+        if COL_AVAILABLE_REF in out.index:
+            out[COL_AVAILABLE_REF] = pd.NA
+    return out
+
+
+def merge_observations(existing: pd.DataFrame, new: pd.DataFrame,
+                       *, dataset: str = "") -> tuple:
+    """Provenance-aware merge of stored ``existing`` and freshly fetched
+    ``new`` observations.
+
+    Observation identity = the DataFrame index (event time) within one
+    dataset; the dataset name encodes instrument/kind/timeframe. Both
+    inputs must have a unique, non-null index — duplicates inside either
+    input are Case C (ambiguous identity) and raise ProvenanceError.
+
+    Returns ``(merged_df, conflicts)`` where ``conflicts`` is a list of
+    audit records for the manifest conflict ledger:
+
+    - **Exact duplicate** (identical market-data payload): rows are
+      merged; earliest valid availability evidence is preserved with its
+      basis/ref; latest acquisition provenance wins the row shell; the
+      superseded batch_ids are recorded in the ledger.
+    - **Conflicting observation** (same key, different payload): the
+      EXISTING stored observation is kept unchanged (fail-safe: no
+      silent overwrite, no availability inheritance across payloads)
+      and a conflict record is appended for audit. Resolution is
+      deterministic — it never depends on input row order.
+    """
+    for label, df in (("existing", existing), ("new", new)):
+        if df.index.has_duplicates:
+            dup = df.index[df.index.duplicated(keep=False)].unique()
+            raise ProvenanceError(
+                f"{dataset or '<dataset>'}: ambiguous observation "
+                f"identity — {label} input has duplicate event-time keys "
+                f"{list(dup[:5])}")
+        if df.index.isna().any():
+            raise ProvenanceError(
+                f"{dataset or '<dataset>'}: {label} input has null "
+                f"event-time keys")
+
+    conflicts = []
+    ex_sorted = existing.sort_index()
+    new_sorted = new.sort_index()
+    common = ex_sorted.index.intersection(new_sorted.index)
+
+    replacements = {}   # key -> merged Series (exact duplicates)
+    for key in sorted(common, key=str):
+        er = ex_sorted.loc[key]
+        nr = new_sorted.loc[key]
+        if isinstance(er, pd.DataFrame):  # defensive; index unique above
+            er, nr = er.iloc[0], nr.iloc[0]
+        # Payload identity requires the same payload column set; schema
+        # drift between the two observations is itself a conflict.
+        e_cols = [c for c in er.index if c not in PROVENANCE_COLUMNS]
+        n_cols = [c for c in nr.index if c not in PROVENANCE_COLUMNS]
+        if set(e_cols) != set(n_cols):
+            e_hash = n_hash = None
+        else:
+            e_hash = payload_hash(er, e_cols)
+            n_hash = payload_hash(nr, n_cols)
+        if e_hash is not None and e_hash == n_hash:
+            merged_row = _merge_exact_duplicate([er, nr])
+            replacements[key] = merged_row
+            superseded = sorted({
+                str(r.get(COL_BATCH_ID)) for r in (er, nr)
+                if pd.notna(r.get(COL_BATCH_ID))})
+            kept_batch = str(merged_row.get(COL_BATCH_ID) or "")
+            dropped = [b for b in superseded if b != kept_batch]
+            if dropped:
+                conflicts.append({
+                    "dataset": dataset, "event_time": str(key),
+                    "payload_sha256": e_hash,
+                    "reason": "exact_duplicate_merged",
+                    "resolution": "merged_provenance",
+                    "kept_batch_id": kept_batch,
+                    "superseded_batch_ids": dropped,
+                })
+        else:
+            # Conflicting payloads (or schema drift): keep existing,
+            # audit the conflict. Never inherit availability across
+            # different payloads.
+            conflicts.append({
+                "dataset": dataset, "event_time": str(key),
+                "existing_payload_sha256": e_hash,
+                "new_payload_sha256": n_hash,
+                "existing_batch_id": str(er.get(COL_BATCH_ID) or ""),
+                "new_batch_id": str(nr.get(COL_BATCH_ID) or ""),
+                "existing_available_at": str(er.get("available_at"))
+                    if pd.notna(er.get("available_at")) else None,
+                "new_available_at": str(nr.get("available_at"))
+                    if pd.notna(nr.get("available_at")) else None,
+                "reason": "payload_conflict",
+                "resolution": "kept_existing",
+            })
+
+    # Non-overlapping new rows pass through; overlapping exact-dup keys
+    # are replaced by their merged row; conflicting keys keep existing.
+    new_only = new_sorted[~new_sorted.index.isin(common)]
+    parts = [ex_sorted]
+    if len(new_only):
+        parts.append(new_only)
+    merged = pd.concat(parts)
+    if replacements:
+        rep_keys = list(replacements.keys())
+        merged = merged[~merged.index.isin(rep_keys)]
+        rep_df = pd.DataFrame(
+            {k: v for k, v in replacements.items()}).T
+        rep_df.index = pd.Index(rep_keys, name=merged.index.name)
+        merged = pd.concat([merged, rep_df])
+    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    return merged, conflicts

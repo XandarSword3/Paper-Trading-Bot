@@ -94,7 +94,8 @@ def _timeframe_for(name: str) -> str | None:
 
 def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
          timeframe: str | None = None, extra: dict | None = None,
-         available_at=None, batches: dict | None = None) -> str:
+         available_at=None, batches: dict | None = None,
+         conflicts: list | None = None) -> str:
     """Persist ``df`` atomically and update the manifest.
 
     ``available_at`` (optional): scalar timestamp or Series aligned with
@@ -112,6 +113,11 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
     either previously recorded or supplied here — otherwise the save is
     rejected. Rows without ``batch_id`` (legacy data) are allowed; their
     ingestion provenance is simply unknown.
+
+    ``conflicts`` (optional): audit records produced by
+    ``provenance.merge_observations`` (payload conflicts kept-existing,
+    exact-duplicate merges). Appended to the manifest's deduplicated
+    conflict ledger.
     """
     if available_at is not None:
         df = df.copy()
@@ -149,7 +155,8 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
     # above this point.
     os.replace(tmp, path)
     update_manifest(name, df, path, source=source, symbol=symbol,
-                    timeframe=timeframe, extra=extra, batches=batches)
+                    timeframe=timeframe, extra=extra, batches=batches,
+                    conflicts=conflicts)
     return path
 
 

@@ -56,6 +56,7 @@ def update_manifest(
     timeframe: str | None = None,
     extra: dict | None = None,
     batches: dict | None = None,
+    conflicts: list | None = None,
 ) -> None:
     with open(parquet_path, "rb") as f:
         file_hash = hashlib.sha256(f.read()).hexdigest()
@@ -97,6 +98,31 @@ def update_manifest(
                 f"content; batch records are immutable")
         batch_map[batch_id] = validated
     prov["batches"] = batch_map
+
+    # Conflict ledger: audit records for payload conflicts and
+    # exact-duplicate merges. Deduplicated by SEMANTIC key (dataset +
+    # event_time + payload hashes + reason) so repeated refreshes that
+    # re-observe the same conflict/merge do not grow the ledger, while
+    # genuinely different conflicts at the same key are preserved.
+    if conflicts:
+        def _dedup_key(rec):
+            return json.dumps({
+                "dataset": rec.get("dataset"),
+                "event_time": rec.get("event_time"),
+                "reason": rec.get("reason"),
+                "existing_payload_sha256": rec.get("existing_payload_sha256"),
+                "new_payload_sha256": rec.get("new_payload_sha256"),
+                "payload_sha256": rec.get("payload_sha256"),
+            }, sort_keys=True, default=str)
+        ledger = list(prov.get("conflicts") or [])
+        seen = {_dedup_key(c) for c in ledger}
+        for rec in conflicts:
+            key = _dedup_key(rec)
+            if key not in seen:
+                ledger.append(rec)
+                seen.add(key)
+        prov["conflicts"] = ledger
+
     entry["provenance"] = prov
 
     manifest[name] = entry
