@@ -226,7 +226,7 @@ def test_other_streams_keep_default_policy():
     recs = lr.build_recorders(60.0)
     by_name = {r.name: r for r in recs}
     bt = by_name["binance_bookticker"]
-    assert bt.backoff_initial == 1.0 and bt.backoff_max == 15.0
+    assert bt.backoff_initial == 1.0 and bt.backoff_max == 5.0
     assert bt.backoff_reset_seconds == 30.0
     assert bt.healthy_reset_seconds == 300.0
     assert bt.require_data_for_reset is True
@@ -239,12 +239,12 @@ def test_other_streams_keep_default_policy():
 
 def test_reconnect_delay_caps_per_stream():
     recs = {r.name: r for r in lr.build_recorders(60.0)}
-    # bookTicker: hard cap 15s (jitter allowed below it).
+    # bookTicker: hard cap 5s (jitter allowed below it).
     bt = recs["binance_bookticker"]
     bt._backoff_failures = 500
     for _ in range(1000):
         d = bt._next_delay()
-        assert 0.0 < d <= 15.0, d
+        assert 0.0 < d <= 5.0, d
     # Liquidations: hard cap 10s.
     for name in ("binance_liquidations", "bybit_liquidations"):
         r = recs[name]
@@ -252,6 +252,27 @@ def test_reconnect_delay_caps_per_stream():
         for _ in range(1000):
             d = r._next_delay()
             assert 0.0 < d <= 10.0, (name, d)
+
+
+def test_bookticker_backoff_progression_and_jitter_ceiling(monkeypatch):
+    """Deterministic progression: 1s -> 2s -> 4s -> 5s -> 5s ... and jitter
+    (even at maximum +25%) can never push a delay past the 5s ceiling."""
+    recs = {r.name: r for r in lr.build_recorders(60.0)}
+    bt = recs["binance_bookticker"]
+
+    # Jitter factor = 1.0 (random() == 0.5) -> raw exponential base.
+    monkeypatch.setattr(lr.random, "random", lambda: 0.5)
+    expected = [1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+    for failures, want in enumerate(expected, start=1):
+        bt._backoff_failures = failures
+        assert bt._next_delay() == pytest.approx(want), (failures, want)
+
+    # Maximum jitter (+25%) still clamps to the 5s ceiling.
+    monkeypatch.setattr(lr.random, "random", lambda: 1.0)
+    for failures in range(1, 20):
+        bt._backoff_failures = failures
+        d = bt._next_delay()
+        assert 0.0 < d <= 5.0, (failures, d)
 
 
 def test_2000_failures_no_overflow_and_thread_survives(tmp_path, monkeypatch):

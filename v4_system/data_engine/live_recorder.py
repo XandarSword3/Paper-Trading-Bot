@@ -704,7 +704,7 @@ def build_recorders(flush_seconds: float) -> list[StreamRecorder]:
                        backoff_max=10.0),
         # bookTicker is high-frequency: a few seconds of silence means a dead
         # socket, so use a data-staleness timeout. Reconnect policy: 1s
-        # initial, x2, cap 15s, jitter; backoff resets after 30s up WITH
+        # initial, x2, cap 5s, jitter; backoff resets after 30s up WITH
         # data (backoff_reset_seconds, separate from the 300s health streak).
         # Binance's /public/stream drops it every ~15-85s, so a 300s reset
         # threshold meant the failure counter never reset and every retry
@@ -713,7 +713,7 @@ def build_recorders(flush_seconds: float) -> list[StreamRecorder]:
                        parse_binance_bookticker, flush_seconds=flush_seconds,
                        sample_seconds=1.0, sample_key=lambda r: r.get("symbol"),
                        staleness_timeout=5.0,
-                       backoff_initial=1.0, backoff_max=15.0,
+                       backoff_initial=1.0, backoff_max=5.0,
                        backoff_reset_seconds=30.0,
                        healthy_reset_seconds=300.0, require_data_for_reset=True,
                        track_health=True),
