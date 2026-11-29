@@ -78,12 +78,25 @@ batches-unrecorded — fully supported.
 
 `available_basis` values (`provenance.AVAILABILITY_BASES`):
 
-| Value | Meaning | Requires `available_at`? |
+| basis | meaning | canonical-eligible? |
 |---|---|---|
-| `receipt` | locally recorded receipt time (e.g. live `_recv_ts`) | yes |
-| `exchange_published` | independently documented exchange publication time | yes |
-| `vendor_published` | independently documented third-party publication time | yes |
-| `unknown` | no availability evidence | must be null |
+| `receipt` | locally recorded receipt timestamp (e.g. `_recv_ts`) — proves delivery through a V4-connected channel | **yes** |
+| `exchange_published` | independently documented exchange publication time | no — source evidence only |
+| `vendor_published` | independently documented third-party publication time | no — source evidence only |
+| `unknown` | no availability evidence | n/a |
+
+`CANONICAL_AVAILABILITY_BASES = {"receipt"}`: only a receipt timestamp
+proves the observation was actually accessible to the V4 pipeline at
+that time. Publication timestamps record WHEN the source made the
+information public, not when V4 could consume it — they are preserved
+in the evidence registry for audit but can never backdate canonical
+`available_at`. `available_at` therefore means: **the earliest
+defensible time the exact observation was accessible through an
+information channel actually available to the V4 strategy** (raw
+source availability — not feature readiness or decision time).
+
+`"unknown"` basis requires `available_at` to be null; all other bases
+require a non-null `available_at` on the stamped claim.
 
 Event-time quality (`EVENT_TIME_QUALITY`, reserved for future use):
 `exchange_timestamp`, `derived`, `unknown`.
@@ -161,11 +174,11 @@ observations is treated as a conflict, never silently aligned.
 - The surviving row keeps the **latest acquisition provenance**
   (`batch_id`/`ingested_at` — most recent observation of the same fact).
 - `available_at`/`available_basis`/`available_ref` take the **earliest
-  defensible evidence** across all duplicates. Ties break
-  deterministically: basis priority `receipt > exchange_published >
-  vendor_published`, then `batch_id`. A duplicate with no evidence never
-  erases existing evidence; if NO duplicate has evidence, availability
-  stays unknown.
+  canonical-eligible evidence** (`receipt` only) across all duplicates.
+  Publication/vendor claims never win canonical selection; if no
+  receipt evidence exists the observation stays availability-unknown.
+  Ties break deterministically by `batch_id`. A duplicate with no
+  evidence never erases existing evidence.
 - **Evidence provenance is independent of acquisition provenance.** The
   surviving row's `batch_id` may be batch B while its availability
   evidence originates in batch A: `evidence_batch_id` records the
@@ -231,6 +244,10 @@ evidence for one payload version can never justify another.
   `availability_evidence_id` requires `available_at` +
   `evidence_batch_id`; evidence ids with conflicting content are
   rejected; registry records are immutable.
+- Canonical eligibility is enforced at `store.save`: a persisted
+  `available_at` with a non-`receipt` `available_basis` is rejected —
+  publication/vendor claims must go through `merge_observations`,
+  which moves them to the registry and leaves `available_at` unknown.
 - An `available_basis` value alone is NOT proof of historical
   availability — WP-G admission gates must verify the evidence itself.
 

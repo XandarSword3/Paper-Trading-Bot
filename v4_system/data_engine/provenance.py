@@ -61,6 +61,15 @@ AVAILABILITY_BASES = (
     "unknown",              # no availability evidence
 )
 
+# Bases eligible to establish the CANONICAL ``available_at`` consumed by
+# PIT. Only ``receipt`` proves the observation was actually delivered
+# through a V4-connected channel at that time. Publication timestamps
+# (exchange/vendor) are retained as source evidence in the registry but
+# CANNOT backdate strategy accessibility — a strategy that only learns
+# of the data via its own receipt path was not able to consume it at
+# the earlier publication time.
+CANONICAL_AVAILABILITY_BASES = frozenset({"receipt"})
+
 # How the event timestamp itself was produced.
 EVENT_TIME_QUALITY = (
     "exchange_timestamp",   # timestamp supplied by the exchange/vendor feed
@@ -225,6 +234,13 @@ def stamp_rows(df: pd.DataFrame, batch: AcquisitionBatch,
     (e.g. a batch id, receipt field name, or document reference) — it
     identifies WHICH evidence backs the timestamp, which the basis
     category alone cannot. This function never invents availability.
+
+    NOTE: ``available_at``/``available_basis`` record the availability
+    CLAIM of the stamped evidence. Only ``receipt``-basis claims are
+    canonical-eligible for PIT; publication/vendor claims are preserved
+    in the evidence registry by ``merge_observations`` but cannot
+    backdate strategy accessibility. Persisted canonical availability
+    is enforced by ``store.save``.
     """
     validate_batch(batch)
     out = df.copy()
@@ -376,9 +392,11 @@ def payload_hash(row: pd.Series, cols: list) -> str:
 def _avail_key(row: pd.Series):
     """Sort key for availability evidence: (has_ts, -ts_as_ns, basis_rank).
 
-    Earlier valid evidence wins; ties break deterministically by basis
-    priority (receipt > exchange_published > vendor_published) then by
-    batch_id. 'unknown' basis never supplies a timestamp.
+    Only bases in ``CANONICAL_AVAILABILITY_BASES`` (currently ``receipt``)
+    are eligible — publication/vendor timestamps are source evidence,
+    not proof of V4 accessibility. Among eligible evidence the earliest
+    timestamp wins; ties break deterministically by batch_id.
+    'unknown' basis never supplies a timestamp.
     """
     av = row.get("available_at")
     if av is None or (isinstance(av, float) and pd.isna(av)) \
@@ -386,10 +404,13 @@ def _avail_key(row: pd.Series):
         return (0, 0, 9, "")
     ts = pd.Timestamp(av)
     basis = str(row.get(COL_AVAILABLE_BASIS) or "unknown")
-    rank = {"receipt": 0, "exchange_published": 1,
-            "vendor_published": 2}.get(basis, 3)
+    if basis not in CANONICAL_AVAILABILITY_BASES:
+        # Publication/vendor timestamps are source evidence only — they
+        # never establish canonical strategy accessibility.
+        return (0, 0, 9, "")
+    rank = {"receipt": 0}.get(basis, 3)
     # max() semantics: has-evidence first, then EARLIEST ts (via -ns),
-    # then strongest basis (via -rank: receipt=0 beats vendor=2).
+    # then strongest basis (via -rank), then batch_id.
     return (1, -ts.value, -rank, str(row.get(COL_BATCH_ID) or ""))
 
 
@@ -399,7 +420,8 @@ def _merge_exact_duplicate(rows: list) -> pd.Series:
     The surviving row keeps the LATEST acquisition provenance
     (ingested_at/batch_id — most recent observation of the same fact)
     while ``available_at``/``available_basis``/``available_ref`` take the
-    EARLIEST valid evidence across all duplicates (availability is a
+    EARLIEST canonical-eligible evidence across all duplicates
+    (availability is a
     property of the information, not of the latest download). Ties are
     broken deterministically by basis priority then batch_id.
     """

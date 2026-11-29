@@ -140,6 +140,23 @@ def save(df: pd.DataFrame, name: str, *, source: str, symbol: str,
         known.add(batch_id)
     provenance.validate_rows_against_batches(df, known)
     provenance.validate_evidence_references(df, known)
+    # Canonical-availability enforcement: a persisted ``available_at``
+    # must be backed by canonical-eligible evidence (currently only
+    # ``receipt``). Publication/vendor claims belong in the evidence
+    # registry, not in the PIT-consumed column. Legacy rows without a
+    # basis column are exempt.
+    if "available_at" in df.columns \
+            and provenance.COL_AVAILABLE_BASIS in df.columns:
+        bad = df["available_at"].notna() & ~df[
+            provenance.COL_AVAILABLE_BASIS].isin(
+                provenance.CANONICAL_AVAILABILITY_BASES)
+        if bad.any():
+            raise provenance.ProvenanceError(
+                f"{int(bad.sum())} row(s) carry available_at with a "
+                f"non-canonical available_basis "
+                f"{sorted(set(df.loc[bad, provenance.COL_AVAILABLE_BASIS].astype(str)))}; "
+                f"only {sorted(provenance.CANONICAL_AVAILABILITY_BASES)} "
+                f"may establish canonical availability")
     # Canonical row-level evidence -> registry records (non-canonical
     # evidence preserved by merge_observations arrives via ``evidence``).
     row_evidence = provenance.collect_evidence_records(df, dataset=name)

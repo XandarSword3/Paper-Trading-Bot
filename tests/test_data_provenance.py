@@ -419,6 +419,10 @@ def test_exact_dup_two_receipt_evidences_earliest_wins():
 
 
 def test_exact_dup_two_publication_timestamps():
+    """Publication/vendor timestamps are source evidence only: they
+    cannot establish canonical strategy availability, so the merged
+    observation stays availability-unknown while BOTH claims are
+    preserved in the evidence registry."""
     b1 = _batch(ingested_at=T0)
     b2 = _batch(ingested_at=T1)
     ex = _stamped(_obs_df([T0]), b1, available_at=T0,
@@ -426,11 +430,13 @@ def test_exact_dup_two_publication_timestamps():
                   available_ref="doc-A")
     new = _stamped(_obs_df([T0]), b2, available_at=T0 + pd.Timedelta(hours=1),
                    available_basis="vendor_published", available_ref="doc-B")
-    merged, _, _ev = provenance.merge_observations(ex, new, dataset="d")
+    merged, _, ev = provenance.merge_observations(ex, new, dataset="d")
     row = merged.loc[T0]
-    assert row["available_at"] == T0
-    assert row["available_basis"] == "exchange_published"
-    assert row["available_ref"] == "doc-A"
+    av = row.get("available_at")
+    assert av is None or pd.isna(av)   # no canonical availability
+    assert row.get("available_basis") in (None, "unknown")
+    bases = {r["available_basis"] for r in ev}
+    assert bases == {"exchange_published", "vendor_published"}
 
 
 def test_exact_dup_different_batches_preserves_history():
@@ -669,9 +675,11 @@ def test_multiple_evidence_records_preserved(store_dir):
     merged, conflicts, ev = provenance.merge_observations(ex, new,
                                                           dataset="d")
     row = merged.loc[T0]
-    # canonical = earliest defensible (publication precedes receipt)
-    assert row["available_at"] == t_pub
-    assert row["available_basis"] == "exchange_published"
+    # canonical = earliest RECEIPT evidence (10:03-style); the earlier
+    # publication timestamp (10:00-style) is retained as source evidence
+    # but cannot backdate V4 accessibility.
+    assert row["available_at"] == t_rcpt
+    assert row["available_basis"] == "receipt"
     # BOTH evidence records preserved in registry
     ids = {r["evidence_id"] for r in ev}
     assert len(ids) == 2
@@ -760,3 +768,98 @@ def test_evidence_id_deterministic():
     i2 = provenance.evidence_id(b, T0, T1, "receipt", "r")
     i3 = provenance.evidence_id(b, T0, T1, "receipt", "other")
     assert i1 == i2 and i1 != i3
+
+
+# ---------------------------------------------------------------------------
+# WP-A final verification: canonical availability = strategy-accessible
+# ---------------------------------------------------------------------------
+
+def test_publication_does_not_backdate_receipt(store_dir):
+    """10:00 publication / 10:03 receipt: canonical availability is the
+    receipt time, never the publication time."""
+    bA = _batch(ingested_at=T0)
+    bB = _batch(ingested_at=T1)
+    t_pub = T0                       # exchange publishes at 10:00
+    t_rcpt = T0 + pd.Timedelta(minutes=3)  # V4 recorder receives 10:03
+    ex = _stamped(_obs_df([T0]), bA, available_at=t_pub,
+                  available_basis="exchange_published", available_ref="pub")
+    new = _stamped(_obs_df([T0]), bB, available_at=t_rcpt,
+                   available_basis="receipt", available_ref="recv_ts")
+    merged, _, ev = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["available_at"] == t_rcpt
+    assert row["available_basis"] == "receipt"
+    # publication evidence retained in registry
+    assert any(r["available_basis"] == "exchange_published" for r in ev)
+
+
+def test_vendor_publication_without_v4_access_not_canonical():
+    b = _batch()
+    out = provenance.stamp_rows(_obs_df([T0]), b,
+                                available_at=T0,
+                                available_basis="vendor_published")
+    # stamping records the claim; canonical reduction happens at merge
+    ex = out
+    new = provenance.stamp_rows(_obs_df([T0]), _batch(ingested_at=T1))
+    merged, _, ev = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    av = row.get("available_at")
+    assert av is None or pd.isna(av)
+    assert any(r["available_basis"] == "vendor_published" for r in ev)
+
+
+def test_multiple_receipt_channels_earliest_wins():
+    bA = _batch(ingested_at=T0)
+    bB = _batch(ingested_at=T1)
+    t1 = T0 + pd.Timedelta(minutes=3)
+    t2 = T0 + pd.Timedelta(minutes=7)
+    ex = _stamped(_obs_df([T0]), bA, available_at=t2,
+                  available_basis="receipt", available_ref="ch-B")
+    new = _stamped(_obs_df([T0]), bB, available_at=t1,
+                   available_basis="receipt", available_ref="ch-A")
+    merged, _, ev = provenance.merge_observations(ex, new, dataset="d")
+    row = merged.loc[T0]
+    assert row["available_at"] == t1          # earliest actual receipt
+    assert row["available_ref"] == "ch-A"
+    assert len({r["evidence_id"] for r in ev}) == 2  # both preserved
+
+
+def test_inaccessible_channel_cannot_set_canonical(store_dir):
+    """A publication claim on the ONLY evidence path leaves the
+    observation availability-unknown; strict PIT must reject it."""
+    bA = _batch(ingested_at=T0)
+    bB = _batch(ingested_at=T1)
+    ex = _stamped(_obs_df([T0]), bA, available_at=T0,
+                  available_basis="exchange_published")
+    new = provenance.stamp_rows(_obs_df([T0]), bB)
+    merged, _, ev = provenance.merge_observations(ex, new, dataset="d")
+    store.save(merged, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+               timeframe="1h",
+               batches={bA.batch_id: bA.to_dict(),
+                        bB.batch_id: bB.to_dict()},
+               evidence=ev)
+    loaded = store.load("BTCUSDT_perp_1h", as_of=T0 + pd.Timedelta(hours=1),
+                        strict=True)
+    assert len(loaded) == 0  # unknown availability -> strict rejects
+
+
+def test_direct_save_rejects_noncanonical_basis(store_dir):
+    """Persisted available_at with a publication basis (bypassing merge)
+    is rejected - canonical eligibility is enforced at save."""
+    b = _batch()
+    df = _stamped(_obs_df([T0]), b, available_at=T0,
+                  available_basis="exchange_published")
+    with pytest.raises(provenance.ProvenanceError):
+        store.save(df, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+                   timeframe="1h", batches={b.batch_id: b.to_dict()})
+
+
+def test_direct_save_accepts_receipt_basis(store_dir):
+    b = _batch()
+    df = _stamped(_obs_df([T0]), b, available_at=T0,
+                  available_basis="receipt")
+    store.save(df, "BTCUSDT_perp_1h", source="t", symbol="BTCUSDT",
+               timeframe="1h", batches={b.batch_id: b.to_dict()})
+    loaded = store.load("BTCUSDT_perp_1h",
+                        as_of=T0 + pd.Timedelta(hours=1), strict=True)
+    assert len(loaded) == 1
