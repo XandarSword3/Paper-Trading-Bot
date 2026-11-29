@@ -435,10 +435,18 @@ def test_state_saved_only_after_data_write_succeeds(tmp_path, monkeypatch):
 
     orig_replace = lr.os.replace
     monkeypatch.setattr(lr.os, "replace", boom)
-    with pytest.raises(OSError):
-        r._flush()
+    # New contract: a failed flush does NOT raise — records are requeued
+    # to the front of the buffer, the error is recorded, and state is not
+    # persisted as if the write succeeded.
+    r._flush()
+    assert r.buffer and r.buffer[0] == {"symbol": "BTCUSDT", "n": 1}
+    assert r._last_error and "persist error" in r._last_error
+    # The failure itself may be persisted (so the watchdog sees it), but
+    # it must record the error, never a false success.
     state_file = tmp_path / "_state" / "binance_liquidations.json"
-    assert not state_file.exists(), "state was saved although the data write failed"
+    if state_file.exists():
+        state = json.loads(state_file.read_text())
+        assert "persist error" in state.get("error", "")
 
 
 # -- fix 4 (round 2): restart gaps of any length ----------------------------
@@ -568,3 +576,60 @@ def test_data_dir_cli_option_redirects_output(tmp_path, monkeypatch):
         # main() rebinds the module global; restore so later tests are
         # not polluted by this redirect.
         lr.DATA_DIR = orig_data_dir
+
+
+# -- WP-E: session identity, singleton lock, receipt-time capture ---------
+
+def test_records_carry_session_and_stream_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(lr, "DATA_DIR", tmp_path)
+    r = lr.StreamRecorder("binance_liquidations", "ws://x",
+                          lr.parse_binance_liquidation, flush_seconds=9999)
+    msg = json.dumps({"e": "forceOrder", "E": 1, "o": {"s": "BTCUSDT"}})
+    ws = FakeWS([("msg", msg)])
+    r._receive_loop_inner(ws, time.time() + 0.5)
+    assert r.buffer, "expected at least one buffered record"
+    rec = r.buffer[0]
+    assert rec["stream"] == "binance_liquidations"
+    assert rec["session_id"] == lr.SESSION_ID
+    assert rec["recorder_schema"] == lr.RECORDER_SCHEMA_VERSION
+    assert rec["_recv_ts"].endswith("+00:00")
+
+
+def test_recv_ts_captured_before_parse(tmp_path, monkeypatch):
+    """_recv_ts must be stamped at message receipt, not after parsing."""
+    monkeypatch.setattr(lr, "DATA_DIR", tmp_path)
+    seen = {}
+    def slow_parse(payload):
+        seen["parse_time"] = lr._utcnow()
+        return lr.parse_binance_liquidation(payload)
+    r = lr.StreamRecorder("binance_liquidations", "ws://x", slow_parse,
+                          flush_seconds=9999)
+    msg = json.dumps({"e": "forceOrder", "E": 1,
+                      "o": {"s": "BTCUSDT", "S": "SELL", "q": "1", "p": "1"}})
+    ws = FakeWS([("msg", msg)])
+    r._receive_loop_inner(ws, time.time() + 0.5)
+    rec = r.buffer[0]
+    from datetime import datetime
+    recv = datetime.fromisoformat(rec["_recv_ts"])
+    assert recv <= seen["parse_time"]
+
+
+def test_instance_lock_blocks_second_recorder(tmp_path):
+    lock1 = lr.InstanceLock(tmp_path)
+    lock1.acquire()
+    try:
+        lock2 = lr.InstanceLock(tmp_path)
+        with pytest.raises(RuntimeError, match="duplicate writer|lock"):
+            lock2.acquire()
+    finally:
+        lock1.release()
+    # After release a new instance can acquire (restart path).
+    lock3 = lr.InstanceLock(tmp_path)
+    lock3.acquire()
+    lock3.release()
+
+
+def test_clock_health_returns_record():
+    rec = lr.clock_health(timeout=10)
+    assert rec["checked_at"].endswith("+00:00")
+    assert rec["status"] in ("ok", "error", "unavailable")

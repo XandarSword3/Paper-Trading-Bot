@@ -381,9 +381,31 @@ def payload_columns(df: pd.DataFrame) -> list:
     return [c for c in df.columns if c not in PROVENANCE_COLUMNS]
 
 
+def _payload_value(v):
+    """Normalize a cell value for deterministic hashing.
+
+    Parquet round-trips return numpy scalars (np.int64, np.float64,
+    np.bool_) while freshly parsed records carry python natives; without
+    normalization the same logical payload hashes differently before and
+    after persistence. ``.item()`` converts numpy scalars to natives.
+    """
+    if hasattr(v, "item") and not isinstance(v, (str, bytes)):
+        try:
+            v = v.item()
+        except (ValueError, AttributeError):
+            pass
+    # Parquet may promote an int column to float64 (e.g. when nulls are
+    # present); 1 and 1.0 are the same logical value for hashing.
+    if isinstance(v, float) and v == v and v.is_integer() \
+            and abs(v) < 2**53:
+        return int(v)
+    return v
+
+
 def payload_hash(row: pd.Series, cols: list) -> str:
     """Deterministic sha256 of a row's market-data payload."""
-    payload = {c: _json.dumps(row[c], default=str, sort_keys=True)
+    payload = {c: _json.dumps(_payload_value(row[c]), default=str,
+                              sort_keys=True)
                for c in cols}
     return hashlib.sha256(
         _json.dumps(payload, sort_keys=True).encode()).hexdigest()

@@ -49,19 +49,142 @@ import json
 import logging
 import os
 import random
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import websocket
 
+try:
+    import msvcrt  # Windows byte-range lock (auto-released on process death)
+except ImportError:  # pragma: no cover - non-Windows fallback
+    msvcrt = None
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
 logger = logging.getLogger("live_recorder")
 
 V4_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = V4_ROOT / "data" / "live"
+
+# Per-process session identity: every record written by this run carries
+# it, so downstream provenance can group observations by recorder session
+# (one AcquisitionBatch per session per stream).
+SESSION_ID = uuid.uuid4().hex[:12]
+RECORDER_SCHEMA_VERSION = 1
+PROCESS_STARTED_AT: datetime | None = None  # set in main()
+
+# Minimum free disk space required before a flush is attempted.
+MIN_FREE_BYTES = 256 * 1024 * 1024  # 256 MiB
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="milliseconds")
+
+
+class InstanceLock:
+    """Singleton guard: at most one recorder process per data directory.
+
+    Uses an OS-level byte-range lock on ``<data_dir>/_state/recorder.lock``.
+    The lock is held by the open file handle and released automatically by
+    the OS if the process crashes — no stale-lock cleanup is ever needed.
+    A second recorder started against the same data dir fails fast instead
+    of silently becoming a duplicate writer.
+    """
+
+    def __init__(self, data_dir: Path):
+        self.path = data_dir / "_state" / "recorder.lock"
+        self._fh = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+b")
+        try:
+            if msvcrt is not None:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            elif fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:  # pragma: no cover - no locking primitive available
+                logger.warning("no file-lock primitive; singleton not enforced")
+        except (OSError, IOError) as exc:
+            fh.close()
+            raise RuntimeError(
+                f"another recorder instance holds the lock for {self.path} "
+                f"({exc}); refusing to start a duplicate writer") from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid={os.getpid()} session={SESSION_ID} "
+                 f"started={_iso(_utcnow())}\n".encode("utf-8"))
+        fh.flush()
+        self._fh = fh  # keep open for the process lifetime
+
+    def release(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def __enter__(self) -> "InstanceLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+def clock_health(timeout: float = 5.0) -> dict:
+    """Best-effort Windows time-sync status via ``w32tm /query /status``.
+
+    Returns a machine-readable record. When the status cannot be
+    established the limitation is recorded honestly — no confidence
+    score is fabricated. Never modifies system time configuration.
+    """
+    rec = {"checked_at": _iso(_utcnow()), "source": "w32tm",
+           "status": "unavailable", "detail": None}
+    try:
+        out = subprocess.run(
+            ["w32tm", "/query", "/status"],
+            capture_output=True, text=True, timeout=timeout)
+        text = out.stdout or ""
+        fields = {}
+        for line in text.splitlines():
+            if ":" in line:
+                k, _, v = line.partition(":")
+                fields[k.strip().lower()] = v.strip()
+        rec["status"] = "ok" if out.returncode == 0 else "error"
+        rec["detail"] = {
+            "source": fields.get("source"),
+            "last_successful_sync": fields.get("last successful sync time"),
+            "stratum": fields.get("stratum"),
+            "poll_interval": fields.get("poll interval"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        rec["detail"] = f"{type(exc).__name__}: {exc}"
+    return rec
+
+
+def _write_clock_health(data_dir: Path) -> None:
+    path = data_dir / "_state" / "clock.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clock_health()), encoding="utf-8")
+    os.replace(tmp, path)
+
 
 BINANCE_LIQ_URL = "wss://fstream.binance.com/market/ws/!forceOrder@arr"
 BINANCE_BOOK_URL = (
@@ -116,12 +239,12 @@ class StreamRecorder:
         self.ws_ping_interval = ws_ping_interval
         self.ws_ping_timeout = ws_ping_timeout
         self.ws_recv_timeout = ws_recv_timeout
-        self._last_pong_ts: float | None = None
+        self._last_pong_mono: float | None = None
         self.flush_seconds = flush_seconds
         self.sample_seconds = sample_seconds
         self.sample_key = sample_key  # rec -> hashable key for sampling
         self._last_emit: dict = {}
-        self.last_flush = time.time()  # stream-level: survives reconnects
+        self._last_flush_mono = time.monotonic()  # monotonic elapsed clock
         self.buffer: list[dict] = []
         self.buffer_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -180,17 +303,45 @@ class StreamRecorder:
             # No data to write; still persist liveness for the watchdog.
             self._persist_state()
             return
+        # Disk-space guard: refuse to write when free space is below the
+        # safety margin rather than filling the disk silently.
+        try:
+            free = shutil.disk_usage(DATA_DIR).free
+        except OSError:
+            free = None
+        if free is not None and free < MIN_FREE_BYTES:
+            with self.buffer_lock:
+                self.buffer = records + self.buffer  # never lose rows
+            self._last_error = (f"disk space low: {free / 1e9:.1f} GB free "
+                                f"(< {MIN_FREE_BYTES / 1e9:.1f} GB required)")
+            self._mark_unhealthy("disk space low")
+            logger.error("%s: %s — flush deferred, records retained",
+                         self.name, self._last_error)
+            self._persist_state()
+            return
         flush_key = self._flush_key()
         out_dir = DATA_DIR / self.name
         final = out_dir / f"{flush_key}.jsonl"
         final.parent.mkdir(parents=True, exist_ok=True)
         tmp = final.with_suffix(".jsonl.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            for rec in records:
-                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, final)
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, final)
+        except Exception as exc:  # noqa: BLE001 — never lose acknowledged rows
+            # Restore the records to the FRONT of the buffer so the next
+            # flush retries them; record the persistence failure.
+            with self.buffer_lock:
+                self.buffer = records + self.buffer
+            self._last_error = f"persist error: {type(exc).__name__}: {exc}"
+            self._mark_unhealthy("persist error")
+            logger.exception("%s: flush failed, %d records requeued: %s",
+                             self.name, len(records), exc)
+            self._persist_state()
+            return
         # State is saved only AFTER the data write succeeded.
         self._persist_state()
         logger.debug("%s: flushed %d records -> %s", self.name, len(records), final)
@@ -262,9 +413,11 @@ class StreamRecorder:
         return True
 
     def _maybe_flush(self) -> None:
-        if time.time() - self.last_flush >= self.flush_seconds:
+        # Monotonic clock for elapsed-time logic (immune to wall-clock
+        # adjustments); _recv_ts remains the wall-clock receipt time.
+        if time.monotonic() - self._last_flush_mono >= self.flush_seconds:
             self._flush()
-            self.last_flush = time.time()
+            self._last_flush_mono = time.monotonic()
 
     def _log_gap(self, gap_start: datetime, gap_end: datetime, reason: str,
                  details: dict | None = None) -> None:
@@ -425,7 +578,7 @@ class StreamRecorder:
                     self._pending_disconnect = None
                     self._last_close = None
                     self._last_error = None
-                self._last_pong_ts = time.time()  # grace period after connect
+                self._last_pong_mono = time.monotonic()  # grace after connect
                 pinger_stop = threading.Event()
                 pinger = None
                 if self.ping_msg:
@@ -510,7 +663,7 @@ class StreamRecorder:
             self._flush()
 
     def _receive_loop_inner(self, ws, deadline: float | None) -> None:
-        conn_last_msg = time.time()  # per-connection: staleness grace period
+        conn_last_msg = time.monotonic()  # per-connection staleness grace
         while not self.stop_event.is_set():
             if deadline and time.time() >= deadline:
                 return
@@ -523,15 +676,15 @@ class StreamRecorder:
             except websocket.WebSocketTimeoutException:
                 self._maybe_flush()
                 if (self.staleness_timeout and conn_last_msg
-                        and time.time() - conn_last_msg > self.staleness_timeout):
+                        and time.monotonic() - conn_last_msg > self.staleness_timeout):
                     logger.warning("%s: stale (no message for %.1fs), reconnecting",
-                                   self.name, time.time() - conn_last_msg)
+                                   self.name, time.monotonic() - conn_last_msg)
                     self._mark_unhealthy("stale timeout")
                     return
-                if (self.ws_ping_timeout and self._last_pong_ts
-                        and time.time() - self._last_pong_ts > self.ws_ping_timeout):
+                if (self.ws_ping_timeout and self._last_pong_mono
+                        and time.monotonic() - self._last_pong_mono > self.ws_ping_timeout):
                     logger.warning("%s: no pong for %.1fs, reconnecting",
-                                   self.name, time.time() - self._last_pong_ts)
+                                   self.name, time.monotonic() - self._last_pong_mono)
                     self._mark_unhealthy("pong timeout")
                     return
                 continue
@@ -551,24 +704,29 @@ class StreamRecorder:
                 logger.warning("%s: close frame code=%s reason=%r", self.name, code, reason)
                 return
             if opcode == 0xA:  # pong: proof of life for the ping keepalive
-                self._last_pong_ts = time.time()
-                conn_last_msg = time.time()
+                self._last_pong_mono = time.monotonic()
+                conn_last_msg = time.monotonic()
                 continue
             if opcode in (0x9,):  # ping
                 try:
                     ws.pong(data)
                 except Exception:  # noqa: BLE001
                     pass
-                conn_last_msg = time.time()
+                conn_last_msg = time.monotonic()
                 continue
             if not data:
                 continue
+            # Receipt timestamp: captured at the moment the WebSocket
+            # message reaches the application, BEFORE decode/parse/
+            # sampling — this is the canonical availability evidence.
+            recv_wall = _utcnow()
+            recv_ts_mono = time.monotonic()
             if isinstance(data, (bytes, bytearray)):
                 raw = data.decode("utf-8", errors="replace")
             else:
                 raw = data
-            self.last_msg_ts = time.time()
-            conn_last_msg = time.time()
+            self.last_msg_ts = recv_wall.timestamp()
+            conn_last_msg = recv_ts_mono
             self._note_message()
             try:
                 msg = json.loads(raw)
@@ -602,7 +760,10 @@ class StreamRecorder:
             if not recs:
                 continue
             for rec in recs:
-                rec["_recv_ts"] = _iso(_utcnow())
+                rec["_recv_ts"] = _iso(recv_wall)
+                rec["stream"] = self.name
+                rec["session_id"] = SESSION_ID
+                rec["recorder_schema"] = RECORDER_SCHEMA_VERSION
                 self._sample_emit(rec)
                 self.msg_count += 1
             self._maybe_flush()
@@ -740,13 +901,42 @@ def main() -> None:
                          "into production data.")
     args = ap.parse_args()
 
-    global DATA_DIR
+    global DATA_DIR, PROCESS_STARTED_AT
     if args.data_dir:
         DATA_DIR = Path(args.data_dir)
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PROCESS_STARTED_AT = _utcnow()
+
+    # Singleton: refuse to start a second recorder against the same data
+    # dir — duplicate writers would corrupt the append-only JSONL stream.
+    lock = InstanceLock(DATA_DIR)
+    try:
+        lock.acquire()
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(2) from exc
+
+    # Session metadata + clock health for provenance and monitoring.
+    try:
+        _write_clock_health(DATA_DIR)
+        session = {
+            "session_id": SESSION_ID,
+            "pid": os.getpid(),
+            "started_at": _iso(PROCESS_STARTED_AT),
+            "recorder_schema": RECORDER_SCHEMA_VERSION,
+            "streams": [r.name for r in build_recorders(args.flush_seconds)],
+            "clock": clock_health(),
+        }
+        spath = DATA_DIR / "_state" / "session.json"
+        spath.parent.mkdir(parents=True, exist_ok=True)
+        stmp = spath.with_suffix(".json.tmp")
+        stmp.write_text(json.dumps(session, indent=2), encoding="utf-8")
+        os.replace(stmp, spath)
+    except Exception as exc:  # noqa: BLE001 — metadata must not stop recording
+        logger.warning("session/clock metadata write failed: %s", exc)
 
     recorders = build_recorders(args.flush_seconds)
     if args.streams:
@@ -771,6 +961,7 @@ def main() -> None:
         for t in threads:
             t.join(timeout=10)
 
+    lock.release()
     for r in recorders:
         logger.info("%s: %d messages recorded", r.name, r.msg_count)
 

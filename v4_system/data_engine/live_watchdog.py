@@ -134,6 +134,48 @@ def check_once(data_dir: Path = DATA_DIR,
                 "detail": "no data rows written recently although the stream "
                           "is connected (missing data, not just disconnects)",
             })
+    # Clock health: receipt timestamps (_recv_ts) are the canonical
+    # availability evidence, so an unsynchronized or unmonitored clock
+    # undermines every observation. The recorder refreshes
+    # _state/clock.json at startup; alert if it is missing or stale.
+    clock_path = data_dir / "_state" / "clock.json"
+    session_marker = data_dir / "_state" / "session.json"
+    if not clock_path.exists():
+        # Only alert when the recorder is known to be the WP-E version
+        # (it writes session.json at startup); legacy dirs predate clock
+        # monitoring and would false-alert forever.
+        if session_marker.exists():
+            alerts.append({
+                "stream": "_recorder",
+                "kind": "clock",
+                "detail": "no clock health record (_state/clock.json); "
+                          "receipt-timestamp reliability is unverified",
+            })
+    else:
+        try:
+            clock = json.loads(clock_path.read_text(encoding="utf-8"))
+            checked = datetime.fromisoformat(clock["checked_at"])
+            cage = (now - checked).total_seconds()
+            if cage > 7200:
+                alerts.append({
+                    "stream": "_recorder",
+                    "kind": "clock",
+                    "detail": f"clock health record is {cage / 3600:.1f}h old; "
+                              "restart the recorder to refresh it",
+                })
+            elif clock.get("status") not in ("ok", "unavailable"):
+                alerts.append({
+                    "stream": "_recorder",
+                    "kind": "clock",
+                    "detail": f"clock health status={clock.get('status')!r}: "
+                              f"{clock.get('detail')}",
+                })
+        except Exception as exc:  # noqa: BLE001
+            alerts.append({
+                "stream": "_recorder",
+                "kind": "clock",
+                "detail": f"unreadable clock health record: {exc}",
+            })
     return alerts
 
 
