@@ -35,6 +35,7 @@ from v4_system.backfill.models import (
     BackfillError, BackfillRequest, BackfillResult, CoverageReport,
     FetchError, MARKET_TYPE_TO_ENDPOINT, MARKET_TYPE_TO_FETCH_KIND,
     ValidationReport)
+from v4_system.backfill.registry_resolver import resolve_instrument
 
 # Binance kline page limits.
 FAPI_LIMIT = 1500
@@ -158,21 +159,66 @@ def _stamp_new_rows(new: pd.DataFrame, *, source: str, endpoint: str,
 
 
 # ---------------------------------------------------------------------------
+# Mandatory registry identity verification (before any exchange access)
+# ---------------------------------------------------------------------------
+
+def _verify_request_instrument(request: BackfillRequest, registry=None,
+                               registry_root=None) -> None:
+    """Verify the request's instrument is registered and consistent.
+
+    Resolves the canonical instrument id through the WP-02 registry and
+    confirms the request's InstrumentSelection matches the registered
+    identity field-by-field. Raises BackfillError on any failure. This
+    runs BEFORE any exchange client is constructed or any network request
+    is made, so an invalid identity results in zero exchange requests.
+    """
+    inst = request.instrument
+    resolved = resolve_instrument(inst.instrument_id, registry=registry,
+                                  registry_root=registry_root)
+    mismatches = []
+    if resolved.exchange != inst.exchange:
+        mismatches.append(f"exchange {inst.exchange!r} != {resolved.exchange!r}")
+    if resolved.market_type != inst.market_type:
+        mismatches.append(
+            f"market_type {inst.market_type!r} != {resolved.market_type!r}")
+    if resolved.native_symbol != inst.native_symbol:
+        mismatches.append(
+            f"native_symbol {inst.native_symbol!r} != {resolved.native_symbol!r}")
+    if mismatches:
+        raise BackfillError(
+            f"instrument identity mismatch for {inst.instrument_id!r}: "
+            + "; ".join(mismatches))
+
+
+# ---------------------------------------------------------------------------
 # Main backfill entry point
 # ---------------------------------------------------------------------------
 
 def backfill_request(request: BackfillRequest,
                      client: Optional[BinanceClient] = None,
                      spot_client: Optional[BinanceClient] = None,
-                     registry=None) -> BackfillResult:
+                     registry=None,
+                     registry_root=None) -> BackfillResult:
     """Execute one BackfillRequest.
 
     ``client``/``spot_client`` are injectable for testing (mock transport).
-    ``registry`` is an optional WP-02 UniverseRegistry for metadata
-    enrichment (not required for the download).
+    ``registry``/``registry_root`` select the WP-02 Universe Registry used
+    for MANDATORY identity resolution before any exchange access. When
+    neither is supplied, the canonical ``config.UNIVERSE_REGISTRY_DIR``
+    is used. Registry membership establishes canonical instrument identity
+    only — NOT trading eligibility or historical universe membership.
     """
     inst = request.instrument
     result = BackfillResult(request=request, status="failed")
+
+    # --- mandatory registry identity resolution (before any exchange access) ---
+    try:
+        _verify_request_instrument(request, registry=registry,
+                                   registry_root=registry_root)
+    except BackfillError as exc:
+        result.status = "failed"
+        result.error = str(exc)
+        return result
 
     # --- holdout guard ---
     end_effective = request.end
@@ -358,11 +404,36 @@ def _final_coverage(df: Optional[pd.DataFrame], request: BackfillRequest,
 def backfill_requests(requests: List[BackfillRequest],
                       client: Optional[BinanceClient] = None,
                       spot_client: Optional[BinanceClient] = None,
-                      registry=None) -> List[BackfillResult]:
-    """Execute multiple backfill requests sequentially."""
-    results = []
-    for req in requests:
-        results.append(backfill_request(req, client=client,
-                                        spot_client=spot_client,
-                                        registry=registry))
-    return results
+                      registry=None,
+                      registry_root=None) -> List[BackfillResult]:
+    """Execute multiple backfill requests.
+
+    ALL selected instrument identities are validated through the WP-02
+    registry BEFORE any network retrieval begins. An invalid instrument
+    in the batch is rejected up front; valid instruments in the same
+    batch still proceed (the error was already discovered before any
+    exchange request). Invalid requests produce a failed result with
+    zero exchange requests.
+    """
+    # Phase 1: validate every instrument identity before any download.
+    pre_results: dict[int, BackfillResult] = {}
+    valid_indices = []
+    for i, req in enumerate(requests):
+        try:
+            _verify_request_instrument(req, registry=registry,
+                                       registry_root=registry_root)
+            valid_indices.append(i)
+        except BackfillError as exc:
+            pre_results[i] = BackfillResult(request=req, status="failed",
+                                            error=str(exc))
+
+    # Phase 2: execute only the validated requests.
+    results: List[Optional[BackfillResult]] = [None] * len(requests)
+    for i, res in pre_results.items():
+        results[i] = res
+    for i in valid_indices:
+        results[i] = backfill_request(requests[i], client=client,
+                                      spot_client=spot_client,
+                                      registry=registry,
+                                      registry_root=registry_root)
+    return results  # type: ignore[return-value]

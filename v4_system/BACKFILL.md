@@ -12,7 +12,8 @@ v4_system/backfill/
   models.py      BackfillRequest, InstrumentSelection, CoverageReport,
                  ValidationReport, BackfillResult, errors
   selection.py   Explicit instrument/timeframe/range selection, manifest
-                 loading, WP-02 registry resolution
+                 loading
+  registry_resolver.py  Mandatory WP-02 registry identity resolution
   guard.py       Holdout/protected-window guard (PREREG IV.2)
   validate.py    Kline validation (identity, timestamps, OHLCV, coverage)
   engine.py      Chunked fetch + validate + merge + save, resume, provenance
@@ -52,18 +53,37 @@ timeframes. Empty instrument or timeframe lists are rejected.
 Unknown/ambiguous ids, unsupported exchanges, unsupported market types
 and unsupported timeframes are rejected with clear errors.
 
-## WP-02 integration
+## WP-02 integration (mandatory registry resolution)
 
-`parse_instrument` uses WP-02 `identity.parse_instrument_id`. When a
-WP-02 `UniverseRegistry` is provided (`--registry`), the instrument is
-looked up to enrich metadata (base/quote assets) and record registration
-status. A missing registry entry is NOT a download blocker (the
-instrument id is self-contained), but it is recorded explicitly.
-Production backfills should use registered instruments.
+Every backfill request MUST resolve its selected instrument through the
+WP-02 Universe Registry BEFORE any exchange request can occur. This
+applies to every entry point: CLI args, JSON manifests, direct
+programmatic `backfill_request`, and batch `backfill_requests`.
 
-**Data coverage ≠ universe membership ≠ trading eligibility.** Downloading
-candles for an instrument does not make it historically eligible, does
-not fabricate listing dates, and does not register it as a side effect.
+`registry_resolver.resolve_instrument`:
+- Parses the canonical id via WP-02 `identity.parse_instrument_id`.
+- Resolves it via `UniverseStore.get_instrument` (never symbol-only).
+- Verifies the registered exchange, market_type and native_symbol match
+  the requested canonical id exactly.
+- Rejects missing, ambiguous or inconsistent identities with a clear
+  `SelectionError`.
+
+Registry location: the canonical `config.UNIVERSE_REGISTRY_DIR`. An
+explicit `--registry-root` (or `registry`/`registry_root` argument) is an
+override, NOT a bypass — it is validated the same way. If no committed
+registry manifest exists, resolution fails clearly before any exchange
+access; a backfill never silently creates or uses an uninitialized
+registry.
+
+For batch requests, ALL selected identities are validated before any
+network retrieval begins; an invalid instrument is rejected up front.
+
+**Registry membership establishes canonical instrument IDENTITY only. It
+does NOT establish trading eligibility or historical universe membership.**
+Downloading candles for a registered instrument does not make it
+historically eligible, does not fabricate listing dates, and does not
+register it as a side effect. No eligibility policy or threshold is
+introduced or modified.
 
 ## Holdout protection
 

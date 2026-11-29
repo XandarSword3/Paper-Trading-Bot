@@ -17,6 +17,7 @@ from v4_system.backfill.selection import (
 from v4_system.backfill.guard import (
     PROTECTED_WINDOWS, excluded_windows, guard_range, subtract_protected)
 from v4_system.backfill.validate import dedupe_klines, validate_klines
+from v4_system.backfill.registry_resolver import resolve_instrument
 from v4_system.backfill.engine import backfill_request, backfill_requests
 
 __all__ = [
@@ -34,6 +35,8 @@ __all__ = [
     "subtract_protected",
     # validate
     "dedupe_klines", "validate_klines",
+    # registry resolution
+    "resolve_instrument",
     # engine
     "backfill_request", "backfill_requests",
 ]

@@ -47,22 +47,27 @@ def _parse_args(argv=None):
     ap.add_argument("--chunk-bars", type=int, default=50000,
                     help="bars per resumable chunk (default 50000)")
     ap.add_argument("--registry", action="store_true",
-                    help="resolve instruments against WP-02 universe registry")
+                    help="explicitly resolve against the canonical WP-02 "
+                         "universe registry (default behavior)")
+    ap.add_argument("--registry-root", default=None,
+                    help="explicit WP-02 registry path override "
+                         "(default: config.UNIVERSE_REGISTRY_DIR)")
     return ap.parse_args(argv)
 
 
 def main(argv=None) -> int:
     args = _parse_args(argv)
 
-    registry = None
-    if args.registry:
-        from v4_system.universe.registry import UniverseRegistry
-        from v4_system.universe.store import UniverseStore
+    # Registry resolution is MANDATORY. --registry-root is an explicit
+    # path override; --registry explicitly selects the canonical registry.
+    # Neither bypasses validation — both are resolved the same way.
+    registry_root = args.registry_root
+    if args.registry and registry_root is None:
         from v4_system.config import UNIVERSE_REGISTRY_DIR
-        registry = UniverseRegistry(UniverseStore(UNIVERSE_REGISTRY_DIR))
+        registry_root = UNIVERSE_REGISTRY_DIR
 
     if args.manifest:
-        requests = load_manifest(args.manifest, registry=registry)
+        requests = load_manifest(args.manifest, registry_root=registry_root)
         # Apply global dry-run override if set.
         if args.dry_run:
             from dataclasses import replace
@@ -81,9 +86,9 @@ def main(argv=None) -> int:
         requests = expand_requests(
             args.instrument, args.timeframe, args.start, args.end,
             dry_run=args.dry_run, chunk_bars=args.chunk_bars,
-            registry=registry)
+            registry_root=registry_root)
 
-    results = backfill_requests(requests, registry=registry)
+    results = backfill_requests(requests, registry_root=registry_root)
 
     # Print a concise report.
     n_ok = sum(1 for r in results if r.ok)

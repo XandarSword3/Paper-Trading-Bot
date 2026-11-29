@@ -13,12 +13,11 @@ and validated against the supported exchange/market types. The native
 symbol is the third component of the id — it is NEVER independently
 supplied, so identity cannot disagree with itself.
 
-Registry resolution (optional): when a WP-02 ``UniverseRegistry`` is
-provided, the instrument is looked up to enrich metadata (base/quote
-assets) and to record whether it is registered. A missing registry entry
-is NOT a download blocker (the instrument id is self-contained), but it
-is recorded explicitly; production backfills should use registered
-instruments.
+Registry resolution (MANDATORY): every instrument id is resolved through
+the WP-02 Universe Registry before any exchange request can occur. A
+syntactically valid but unregistered id is rejected. Registry membership
+establishes canonical instrument IDENTITY only — it does NOT establish
+trading eligibility or historical universe membership.
 """
 from __future__ import annotations
 
@@ -28,10 +27,10 @@ from typing import Iterable, Optional
 import pandas as pd
 
 from v4_system.data_engine import pit
-from v4_system.universe.identity import parse_instrument_id
 from v4_system.backfill.models import (
     BackfillRequest, InstrumentSelection, SelectionError,
     SUPPORTED_EXCHANGES, SUPPORTED_MARKET_TYPES)
+from v4_system.backfill.registry_resolver import resolve_instrument
 
 # Supported candle timeframes = the WP-04/PIT candle-closure set. Extended
 # Binance intervals (3m, 30m, 2h, ...) are NOT supported because they lack
@@ -48,62 +47,40 @@ def validate_timeframe(timeframe: str) -> str:
 
 
 def parse_instrument(instrument_id: str,
-                     registry=None) -> InstrumentSelection:
-    """Parse and validate a canonical instrument id.
+                     registry=None,
+                     registry_root: Optional[str] = None
+                     ) -> InstrumentSelection:
+    """Resolve and validate a canonical instrument id via the WP-02 registry.
 
-    ``registry`` (optional) is a WP-02 UniverseRegistry used to enrich
-    metadata and record registration status. Never required for the
-    download itself.
+    Registry resolution is MANDATORY: the instrument must be registered.
+    ``registry`` (optional) is a WP-02 UniverseRegistry/UniverseStore
+    override; ``registry_root`` is an explicit registry path override.
+    Neither is a bypass — both are validated the same way. When neither
+    is supplied, the canonical ``config.UNIVERSE_REGISTRY_DIR`` is used.
     """
-    if not instrument_id or not isinstance(instrument_id, str):
-        raise SelectionError("instrument_id must be a non-empty string")
-    try:
-        exchange, market_type, native_symbol = parse_instrument_id(
-            instrument_id.strip())
-    except ValueError as exc:
-        raise SelectionError(f"invalid instrument_id {instrument_id!r}: {exc}") from exc
-
-    exchange = exchange.strip().lower()
-    market_type = market_type.strip().lower()
-    native_symbol = native_symbol.strip().upper()
-
-    if exchange not in SUPPORTED_EXCHANGES:
+    sel = resolve_instrument(instrument_id, registry=registry,
+                             registry_root=registry_root)
+    if sel.exchange not in SUPPORTED_EXCHANGES:
         raise SelectionError(
-            f"unsupported exchange {exchange!r}; supported: "
+            f"unsupported exchange {sel.exchange!r}; supported: "
             f"{list(SUPPORTED_EXCHANGES)}")
-    if market_type not in SUPPORTED_MARKET_TYPES:
+    if sel.market_type not in SUPPORTED_MARKET_TYPES:
         raise SelectionError(
-            f"unsupported market_type {market_type!r} for {instrument_id!r}; "
-            f"supported: {list(SUPPORTED_MARKET_TYPES)}. Inverse/coin-margined "
+            f"unsupported market_type {sel.market_type!r} for "
+            f"{sel.instrument_id!r}; supported: "
+            f"{list(SUPPORTED_MARKET_TYPES)}. Inverse/coin-margined "
             f"perpetuals are not supported by this backfill.")
-
-    base_asset = ""
-    quote_asset = ""
-    registered = False
-    if registry is not None:
-        try:
-            rec = registry.store.get_instrument(instrument_id.strip())
-        except Exception:
-            rec = None
-        if rec is not None:
-            registered = True
-            base_asset = rec.get("base_asset", "") or ""
-            quote_asset = rec.get("quote_asset", "") or ""
-
-    return InstrumentSelection(
-        instrument_id=f"{exchange}:{market_type}:{native_symbol}",
-        exchange=exchange, market_type=market_type,
-        native_symbol=native_symbol,
-        base_asset=base_asset, quote_asset=quote_asset,
-        registered_in_universe=registered)
+    return sel
 
 
 def make_request(instrument_id: str, timeframe: str,
                  start, end=None, dry_run: bool = False,
                  chunk_bars: int = 50000,
-                 registry=None) -> BackfillRequest:
+                 registry=None,
+                 registry_root: Optional[str] = None) -> BackfillRequest:
     """Build a validated BackfillRequest from explicit arguments."""
-    instrument = parse_instrument(instrument_id, registry=registry)
+    instrument = parse_instrument(instrument_id, registry=registry,
+                                  registry_root=registry_root)
     tf = validate_timeframe(timeframe)
     start_ts = pd.Timestamp(start)
     if start_ts.tzinfo is None:
@@ -120,7 +97,8 @@ def make_request(instrument_id: str, timeframe: str,
         dry_run=dry_run, chunk_bars=chunk_bars)
 
 
-def load_manifest(path: str, registry=None) -> list:
+def load_manifest(path: str, registry=None,
+                  registry_root: Optional[str] = None) -> list:
     """Load a JSON selection manifest into BackfillRequests.
 
     Manifest format::
@@ -160,7 +138,7 @@ def load_manifest(path: str, registry=None) -> list:
         for tf in tfs:
             requests.append(make_request(
                 iid, tf, start, end, dry_run=dry_run, chunk_bars=chunk_bars,
-                registry=registry))
+                registry=registry, registry_root=registry_root))
     return requests
 
 
@@ -168,7 +146,8 @@ def expand_requests(instrument_ids: Iterable[str],
                     timeframes: Iterable[str],
                     start, end=None, dry_run: bool = False,
                     chunk_bars: int = 50000,
-                    registry=None) -> list:
+                    registry=None,
+                    registry_root: Optional[str] = None) -> list:
     """Build the cross-product of explicit instruments × timeframes.
 
     This is the ONLY way multiple instruments are selected: the caller
@@ -185,5 +164,5 @@ def expand_requests(instrument_ids: Iterable[str],
         for tf in tfs:
             requests.append(make_request(
                 iid, tf, start, end, dry_run=dry_run, chunk_bars=chunk_bars,
-                registry=registry))
+                registry=registry, registry_root=registry_root))
     return requests
