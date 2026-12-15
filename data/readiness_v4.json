@@ -1,6 +1,6 @@
 {
   "ready_for_live": false,
-  "generated_at": "2026-12-13T22:03:18.865439+00:00",
+  "generated_at": "2026-12-15T02:25:26.072441+00:00",
   "strategy": "v4",
   "reasons": [
     "annualized paper Sharpe -1.36 < required 0.5",
